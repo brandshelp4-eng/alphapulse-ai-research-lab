@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AlphaPulse AI Research Lab — Phase 3B</title>
+  <title>AlphaPulse AI Research Lab — Auto-Pilot</title>
   <style>
     :root { --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; --purple:#a855f7; --green:#10b981; --red:#ef4444; --amber:#f59e0b; }
     * { box-sizing:border-box; }
@@ -36,8 +36,9 @@
 <body>
   <header>
     <div>
-      <h1>AlphaPulse AI Research Lab — Phase 3B</h1>
+      <h1>AlphaPulse AI Research Lab — Auto-Pilot</h1>
       <div style="font-size:12px;color:var(--muted)" id="serverMeta">Loading status (IST)...</div>
+      <div style="font-size:11px;color:#38bdf8;margin-top:3px;" id="autoMeta">Auto-Pilot: Initializing...</div>
     </div>
     <span class="badge">PAPER & RESEARCH ONLY • REAL ORDERS DISABLED</span>
   </header>
@@ -146,7 +147,11 @@ async function refreshStatus() {
   const r = await fetch('/api/status');
   const d = await r.json();
   document.getElementById('serverMeta').textContent =
-    `v${d.version} | DB: ${d.db_backend || 'SQLITE'} | Server IST: ${d.server_time_ist} | Restarts: ${d.restart_count} | Live Collector: ${d.live_collector_enabled ? 'ON' : 'OFF'}`;
+    `v${d.version} | DB: ${d.db_backend || 'SQLITE'} | Server IST: ${d.server_time_ist} | Restarts: ${d.restart_count} | Live Collector: ${d.live_collector_enabled ? 'ON' : 'OFF'} | Auto-Pilot: ${d.autopilot_status ? d.autopilot_status.job : 'ON'}`;
+
+  const ap = d.autopilot_status || {};
+  const lr = d.last_auto_research ? ` | Last Weekly Run: ${d.last_auto_research.utc}` : '';
+  document.getElementById('autoMeta').textContent = `Auto-Pilot [${ap.job || 'IDLE'}]: ${ap.detail || 'Ready'}${lr}`;
 
   const tbody = document.getElementById('coverageBody');
   tbody.innerHTML = !d.coverage.length
