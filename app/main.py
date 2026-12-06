@@ -18,6 +18,7 @@ from app.importers import (
 from app.live_collector import LiveCollectorService
 from app.paper_validator import evaluate_all_trials, sync_enrolled_trials
 from app.planner import run_autonomous_planner
+from app.scheduler import AutoPilotScheduler
 from app.simulator import run_controlled_replay_experiment
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -34,7 +35,7 @@ def _dump_model(model: BaseModel) -> dict:
     return model.model_dump() if hasattr(model, "model_dump") else model.dict()
 
 
-def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bool] = None) -> FastAPI:
+def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bool] = None, enable_autopilot: Optional[bool] = None) -> FastAPI:
     db = LabDatabase(db_path or os.environ.get("LAB_DB_PATH", "./data/alphapulse_lab.db"))
     live_flag = (
         enable_live_collector
@@ -42,10 +43,13 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         else os.environ.get("LIVE_COLLECTOR_ENABLED", "true").lower() == "true"
     )
     collector = LiveCollectorService(db, poll_interval_sec=60)
+    auto_flag = enable_autopilot if enable_autopilot is not None else os.environ.get('AUTOPILOT_ENABLED', 'true').lower() == 'true'
+    scheduler = AutoPilotScheduler(db, check_interval_sec=120)
 
     app = FastAPI(title="AlphaPulse AI Research Lab (Phase 3B)", version=__version__)
     app.state.db = db
     app.state.collector = collector
+    app.state.scheduler = scheduler
 
     @app.on_event("startup")
     async def _on_startup():
@@ -57,9 +61,12 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             pass
         if live_flag:
             collector.start()
+        if auto_flag:
+            scheduler.start()
 
     @app.on_event("shutdown")
     async def _on_shutdown():
+        await scheduler.stop()
         await collector.stop()
 
     class ImportRequest(BaseModel):
@@ -81,6 +88,10 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         timeframe: str = "4h"
         max_overlap_jaccard: float = 0.60
 
+    @app.get("/api/health")
+    def health_ping():
+        return {"status": "ok", "version": __version__, "db": db.backend, "autopilot": scheduler.current_job}
+
     @app.get("/")
     def serve_dashboard():
         return FileResponse(os.path.join(STATIC_DIR, "index.html"))
@@ -100,6 +111,9 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             "restart_count": db.get_state("restart_count", 1),
             "live_collector_enabled": live_flag,
             "last_live_poll": db.get_state("live_collector_last_poll"),
+            "autopilot_enabled": auto_flag,
+            "autopilot_status": db.get_state("autopilot_status", {"job": "IDLE", "detail": "Starting..."}),
+            "last_auto_research": db.get_state("last_auto_research"),
             "coverage": coverage,
         }
 
@@ -208,8 +222,8 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         return {"trades": db.list_paper_trades(limit=100)}
 
     @app.post("/api/paper/evaluate-now")
-    def trigger_paper_eval():
-        return evaluate_all_trials(db)
+    def trigger_paper_eval(check_staleness: bool = True):
+        return evaluate_all_trials(db, check_wall_clock_staleness=check_staleness)
 
     @app.get("/api/handoff/approved-cards")
     def live_app_handoff(include_forward_testing: bool = True):

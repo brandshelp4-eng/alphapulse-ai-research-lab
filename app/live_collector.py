@@ -1,4 +1,4 @@
-"""Always-On Live Closed-Candle Collector + Automatic Forward Paper Validation Trigger."""
+"""Always-On Non-Blocking Live Closed-Candle Collector + Forward Paper Validation Trigger."""
 
 import asyncio
 import time
@@ -17,30 +17,38 @@ class LiveCollectorService:
         self.poll_interval_sec = poll_interval_sec
         self._running = False
         self._task = None
+        self._lock = asyncio.Lock()
 
     async def poll_once(self) -> List[Dict[str, Any]]:
-        results = []
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            for tf in ["15m", "1h", "4h"]:
-                try:
-                    results.append(await self._poll_delta(client, "BTCUSD", tf))
-                except Exception as exc:
-                    results.append({"exchange": "DELTA_INDIA", "symbol": "BTCUSD", "timeframe": tf, "error": str(exc)})
-            for tf in ["15m", "1h", "4h"]:
-                try:
-                    results.append(await self._poll_binance(client, "BTCUSDT", tf))
-                except Exception as exc:
-                    results.append({"exchange": "BINANCE_UM", "symbol": "BTCUSDT", "timeframe": tf, "error": str(exc)})
+        if self._lock.locked():
+            return [{"note": "Poll already in progress; skipped overlap."}]
 
-        # Automatically step forward paper trials on any newly closed live candles
-        paper_summary = {}
-        try:
-            paper_summary = evaluate_all_trials(self.db)
-        except Exception as exc:
-            paper_summary = {"error": str(exc)}
+        async with self._lock:
+            results = []
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                for tf in ["15m", "1h", "4h", "1d"]:
+                    try:
+                        results.append(await self._poll_delta(client, "BTCUSD", tf))
+                    except Exception as exc:
+                        results.append({"exchange": "DELTA_INDIA", "symbol": "BTCUSD", "timeframe": tf, "error": str(exc)})
+                for tf in ["15m", "1h", "4h", "1d"]:
+                    try:
+                        results.append(await self._poll_binance(client, "BTCUSDT", tf))
+                    except Exception as exc:
+                        results.append({"exchange": "BINANCE_UM", "symbol": "BTCUSDT", "timeframe": tf, "error": str(exc)})
 
-        self.db.set_state("live_collector_last_poll", {"utc": utc_now_iso(), "results": results, "paper_eval": paper_summary})
-        return results
+            # Run sync DB/evaluation off the async event loop so HTTP stays fast
+            try:
+                paper_summary = await asyncio.to_thread(evaluate_all_trials, self.db, True)
+            except Exception as exc:
+                paper_summary = {"error": str(exc)}
+
+            await asyncio.to_thread(
+                self.db.set_state,
+                "live_collector_last_poll",
+                {"utc": utc_now_iso(), "results": results, "paper_eval": paper_summary},
+            )
+            return results
 
     async def _poll_delta(self, client: httpx.AsyncClient, symbol: str, tf: str) -> Dict[str, Any]:
         interval_ms = TF_MS[tf]
@@ -56,7 +64,8 @@ class LiveCollectorService:
             close_ms = open_ms + interval_ms
             if close_ms <= now_ms:
                 rows.append(("DELTA_INDIA", symbol, tf, open_ms, close_ms, float(item["open"]), float(item["high"]), float(item["low"]), float(item["close"]), float(item.get("volume", 0.0)), None, "LIVE", rec_iso, round((now_ms - close_ms) / 1000.0, 2)))
-        return {"exchange": "DELTA_INDIA", "symbol": symbol, "timeframe": tf, **self.db.upsert_candles(rows, "DELTA_INDIA", symbol, tf, interval_ms)}
+        stats = await asyncio.to_thread(self.db.upsert_candles, rows, "DELTA_INDIA", symbol, tf, interval_ms)
+        return {"exchange": "DELTA_INDIA", "symbol": symbol, "timeframe": tf, **stats}
 
     async def _poll_binance(self, client: httpx.AsyncClient, symbol: str, tf: str) -> Dict[str, Any]:
         interval_ms = TF_MS[tf]
@@ -70,7 +79,8 @@ class LiveCollectorService:
             close_ms = open_ms + interval_ms
             if close_ms <= now_ms:
                 rows.append(("BINANCE_UM", symbol, tf, open_ms, close_ms, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5]), float(k[9]), "LIVE", rec_iso, round((now_ms - close_ms) / 1000.0, 2)))
-        return {"exchange": "BINANCE_UM", "symbol": symbol, "timeframe": tf, **self.db.upsert_candles(rows, "BINANCE_UM", symbol, tf, interval_ms)}
+        stats = await asyncio.to_thread(self.db.upsert_candles, rows, "BINANCE_UM", symbol, tf, interval_ms)
+        return {"exchange": "BINANCE_UM", "symbol": symbol, "timeframe": tf, **stats}
 
     async def _loop(self) -> None:
         while self._running:
