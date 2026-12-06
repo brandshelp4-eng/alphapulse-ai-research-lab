@@ -3,44 +3,46 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AlphaPulse AI Research Lab — Phase 1</title>
+  <title>AlphaPulse AI Research Lab — Phase 2</title>
   <style>
-    :root { --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; --green:#10b981; --red:#ef4444; --amber:#f59e0b; }
+    :root { --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; --purple:#a855f7; --green:#10b981; --red:#ef4444; --amber:#f59e0b; }
     * { box-sizing:border-box; }
-    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:16px; max-width:1180px; margin:auto; }
+    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:16px; max-width:1200px; margin:auto; }
     header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; border-bottom:1px solid var(--border); padding-bottom:12px; margin-bottom:16px; }
     h1 { margin:0; font-size:20px; color:var(--accent); }
     .badge { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#064e3b; color:#6ee7b7; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:14px; margin-bottom:16px; }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(290px, 1fr)); gap:14px; margin-bottom:16px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; }
     .card h2 { margin:0 0 10px; font-size:15px; color:#f8fafc; }
     label { display:block; font-size:12px; color:var(--muted); margin:8px 0 4px; }
     select, input { width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#020617; color:var(--text); font-size:13px; }
     button { margin-top:12px; width:100%; padding:10px; border:none; border-radius:8px; background:var(--accent); color:#020617; font-weight:700; cursor:pointer; font-size:13px; }
+    button.planner-btn { background:var(--purple); color:#fff; }
     button:disabled { opacity:0.5; cursor:wait; }
     table { width:100%; border-collapse:collapse; font-size:12px; margin-top:10px; }
-    th, td { padding:8px; border-bottom:1px solid var(--border); text-align:left; }
+    th, td { padding:8px; border-bottom:1px solid var(--border); text-align:left; vertical-align:top; }
     th { color:var(--muted); font-weight:600; }
-    .status-pill { padding:2px 8px; border-radius:6px; font-size:11px; font-weight:600; }
+    .status-pill { padding:2px 8px; border-radius:6px; font-size:11px; font-weight:600; display:inline-block; }
     .ok { background:#064e3b; color:#6ee7b7; }
     .warn { background:#78350f; color:#fcd34d; }
     .bad { background:#7f1d1d; color:#fca5a5; }
-    .log { font-family:monospace; font-size:12px; background:#020617; padding:10px; border-radius:8px; margin-top:10px; max-height:180px; overflow:auto; white-space:pre-wrap; }
+    .log { font-family:monospace; font-size:12px; background:#020617; padding:10px; border-radius:8px; margin-top:10px; max-height:170px; overflow:auto; white-space:pre-wrap; }
     .table-wrap { overflow-x:auto; }
+    a { color:var(--accent); text-decoration:none; }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <h1>AlphaPulse AI Research Lab — Phase 1</h1>
+      <h1>AlphaPulse AI Research Lab — Phase 2</h1>
       <div style="font-size:12px;color:var(--muted)" id="serverMeta">Loading status (IST)...</div>
     </div>
     <span class="badge">PAPER & RESEARCH ONLY • REAL ORDERS DISABLED</span>
   </header>
 
   <div class="grid">
-    <div class="card">
-      <h2>1. Historical Data Importer (Binance & Delta India)</h2>
+    <div class="card" style="margin-bottom:0">
+      <h2>1. Historical Data Importer</h2>
       <label>Exchange & Contract</label>
       <select id="impExchange">
         <option value="BINANCE_UM">BINANCE_UM — BTCUSDT Perpetual</option>
@@ -54,70 +56,82 @@
         <option value="1d">1d (Macro Setup)</option>
         <option value="5m">5m (Execution Intrabar)</option>
       </select>
-      <label>Binance Start Date (YYYY-MM-DD) / Delta Days Back</label>
-      <input id="impStart" value="2024-01-01" />
+      <label>Binance Start Date (YYYY-MM-DD)</label>
+      <input id="impStart" value="2023-01-01" />
       <button id="btnImport" onclick="runImport()">Import Historical Futures Data</button>
       <div class="log" id="impLog">Ready.</div>
     </div>
 
-    <div class="card">
-      <h2>2. Controlled-Replay Execution Simulator</h2>
+    <div class="card" style="margin-bottom:0;border-color:#581c87;">
+      <h2>2. Autonomous AI Planner (Phase 2)</h2>
+      <p style="font-size:12px;color:var(--muted);margin:0 0 6px;">6 Setup Families × Regimes × Flexible SL/T1/T2/Trail Grammar → DEV Stability → Frozen VAL → Locked Holdout → Overlap Check</p>
       <label>Exchange</label>
-      <select id="simExchange">
+      <select id="planExchange">
         <option value="BINANCE_UM">BINANCE_UM (BTCUSDT)</option>
         <option value="DELTA_INDIA">DELTA_INDIA (BTCUSD)</option>
       </select>
       <label>Timeframe</label>
-      <select id="simTf">
+      <select id="planTf">
         <option value="4h">4h</option>
         <option value="1h">1h</option>
         <option value="15m">15m</option>
         <option value="1d">1d</option>
       </select>
-      <label>Setup Family & Direction</label>
+      <button id="btnPlanner" class="planner-btn" onclick="runPlanner()">Launch Autonomous AI Research Cycle</button>
+      <div class="log" id="planSummary">Click to auto-discover, freeze, and stress-test setups.</div>
+    </div>
+
+    <div class="card" style="margin-bottom:0">
+      <h2>3. Manual Controlled-Replay Lab</h2>
+      <label>Exchange & Timeframe</label>
       <div style="display:flex;gap:8px;">
-        <select id="simFamily">
-          <option value="EMA_PULLBACK">EMA Pullback</option>
-          <option value="EMA_CROSSOVER">EMA Crossover</option>
-          <option value="ZONE_BREAKOUT_RETEST">Zone Breakout</option>
-          <option value="LIQUIDITY_SWEEP_RECLAIM">Liquidity Sweep & Reclaim</option>
-        </select>
-        <select id="simSide" style="width:110px;">
-          <option value="LONG">LONG</option>
-          <option value="SHORT">SHORT</option>
-        </select>
+        <select id="simExchange"><option value="BINANCE_UM">BINANCE_UM</option><option value="DELTA_INDIA">DELTA_INDIA</option></select>
+        <select id="simTf" style="width:90px;"><option value="4h">4h</option><option value="1h">1h</option><option value="15m">15m</option><option value="1d">1d</option></select>
       </div>
-      <button id="btnSim" onclick="runSimulation()">Run Controlled Replay + Stress Test</button>
-      <div class="log" id="simSummary">Select venue & setup to replay identical entries across SL, T1/T2 & Trail rules.</div>
+      <label>Setup Family, Direction & Regime</label>
+      <select id="simFamily">
+        <option value="EMA_PULLBACK">EMA Pullback</option>
+        <option value="EMA_CROSSOVER">EMA Crossover</option>
+        <option value="ZONE_BREAKOUT_RETEST">Zone Breakout</option>
+        <option value="LIQUIDITY_SWEEP_RECLAIM">Liquidity Sweep & Reclaim</option>
+        <option value="STRUCTURE_TREND_BOS">Structure Trend BOS</option>
+        <option value="VOLATILITY_EXPANSION_FADE">Volatility Expansion Fade</option>
+      </select>
+      <div style="display:flex;gap:8px;margin-top:6px;">
+        <select id="simSide"><option value="LONG">LONG</option><option value="SHORT">SHORT</option></select>
+        <select id="simRegime"><option value="ALL">Regime: ALL</option><option value="TRENDING">TRENDING</option><option value="HIGH_VOL">HIGH_VOL</option></select>
+      </div>
+      <button id="btnSim" onclick="runSimulation()">Run Manual Controlled Replay</button>
+      <div class="log" id="simSummary">Ready.</div>
     </div>
   </div>
 
-  <div class="card" style="margin-bottom:16px;">
-    <h2>Feed Health & Data Coverage (UTC Stored • IST Displayed)</h2>
+  <div class="card">
+    <h2>Autonomous Planner Results (DEV → Stability → Frozen VAL → Locked Holdout)</h2>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Exchange</th><th>Symbol</th><th>TF</th><th>Total (Backfill / Live)</th><th>Coverage (IST)</th><th>Gaps / Dupes</th><th>Status</th></tr></thead>
-        <tbody id="coverageBody"><tr><td colspan="7">No data imported yet.</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card" style="margin-bottom:16px;">
-    <h2>Controlled Replay Comparison (Same Entries • Different SL / T1 / T2 / Trail)</h2>
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>Variant</th><th>Filled / Missed</th><th>Net R</th><th>Expectancy</th><th>PF</th><th>T1 Hit</th><th>T2 Hit</th><th>SL Before T1</th><th>Ambiguity</th></tr></thead>
-        <tbody id="replayBody"><tr><td colspan="9">Run a simulation above to compare variants.</td></tr></tbody>
+        <thead><tr><th>Setup & Flexible Trade Mgmt</th><th>Status & Reason</th><th>DEV</th><th>Frozen VAL</th><th>Locked Holdout + Stress</th><th>Card</th></tr></thead>
+        <tbody id="planBody"><tr><td colspan="6" style="color:#9ca3af">Launch Autonomous AI Planner above to generate evidence-backed candidates.</td></tr></tbody>
       </table>
     </div>
   </div>
 
   <div class="card">
-    <h2>Saved Experiments & Versioned JSON Rule Cards</h2>
+    <h2>Feed Health & Data Coverage (UTC Stored • IST Displayed)</h2>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Exp ID</th><th>Venue / Setup</th><th>Evidence Status</th><th>Created (UTC)</th><th>Export</th></tr></thead>
-        <tbody id="expBody"><tr><td colspan="5">No experiments saved yet.</td></tr></tbody>
+        <thead><tr><th>Exchange</th><th>Symbol</th><th>TF</th><th>Total (Backfill / Live)</th><th>Coverage (IST)</th><th>Gaps / Dupes</th><th>Status</th></tr></thead>
+        <tbody id="coverageBody"><tr><td colspan="7">Loading...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Saved Autonomous Reports & Rule Cards</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Run ID</th><th>Venue / TF</th><th>Tested / Promoted / Overlap</th><th>Created (UTC)</th><th>Downloads</th></tr></thead>
+        <tbody id="runsBody"><tr><td colspan="5" style="color:#9ca3af">No autonomous planner runs yet.</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -127,10 +141,10 @@ async function refreshStatus() {
   const r = await fetch('/api/status');
   const d = await r.json();
   document.getElementById('serverMeta').textContent =
-    `Server IST: ${d.server_time_ist} | Restarts: ${d.restart_count} | Live Collector: ${d.live_collector_enabled ? 'ON' : 'OFF'}`;
+    `v${d.version} | Server IST: ${d.server_time_ist} | Restarts: ${d.restart_count} | Live Collector: ${d.live_collector_enabled ? 'ON' : 'OFF'}`;
   const tbody = document.getElementById('coverageBody');
   if (!d.coverage.length) {
-    tbody.innerHTML = '<tr><td colspan="7" style="color:#9ca3af">No candles imported yet. Use Panel 1 to import Binance or Delta India data.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" style="color:#9ca3af">No candles imported yet. Use Panel 1 first.</td></tr>';
   } else {
     tbody.innerHTML = d.coverage.map(c => `
       <tr>
@@ -141,69 +155,85 @@ async function refreshStatus() {
         <td><span class="status-pill ${c.status === 'HEALTHY' ? 'ok' : 'warn'}">${c.status || 'OK'}</span></td>
       </tr>`).join('');
   }
-  const er = await fetch('/api/experiments');
-  const ed = await er.json();
-  const eb = document.getElementById('expBody');
-  if (!ed.experiments.length) {
-    eb.innerHTML = '<tr><td colspan="5" style="color:#9ca3af">No experiments yet.</td></tr>';
+  const rr = await fetch('/api/planner/runs');
+  const rd = await rr.json();
+  const rb = document.getElementById('runsBody');
+  if (!rd.runs.length) {
+    rb.innerHTML = '<tr><td colspan="5" style="color:#9ca3af">No planner runs yet.</td></tr>';
   } else {
-    eb.innerHTML = ed.experiments.map(e => `
+    rb.innerHTML = rd.runs.map(x => `
       <tr>
-        <td><b>${e.exp_id}</b></td>
-        <td>${e.exchange} ${e.symbol} ${e.timeframe} • ${e.setup_family} (${e.side})</td>
-        <td><span class="status-pill ${e.evidence_status === 'FORWARD TESTING' ? 'ok' : (e.evidence_status === 'NEEDS MORE DATA' ? 'warn' : 'bad')}">${e.evidence_status}</span></td>
-        <td>${e.created_at_utc}</td>
-        <td><a href="/api/export/rule-card/${e.exp_id}" style="color:#38bdf8">Download JSON Card</a></td>
+        <td><b>${x.run_id}</b></td>
+        <td>${x.exchange} ${x.symbol} ${x.timeframe}</td>
+        <td>${x.total_hypotheses_tested} tested • <b>${x.promoted_count} promoted</b> • ${x.overlap_excluded_count} overlap</td>
+        <td>${x.created_at_utc}</td>
+        <td><a href="/api/planner/report/${x.run_id}?fmt=md">Report (.md)</a> | <a href="/api/planner/report/${x.run_id}?fmt=json">JSON</a></td>
       </tr>`).join('');
   }
 }
 
 async function runImport() {
-  const btn = document.getElementById('btnImport');
-  const log = document.getElementById('impLog');
-  btn.disabled = true; log.textContent = 'Importing historical candles... please wait.';
+  const btn = document.getElementById('btnImport'); const log = document.getElementById('impLog');
+  btn.disabled = true; log.textContent = 'Importing historical candles...';
   try {
-    const body = {
-      exchange: document.getElementById('impExchange').value,
-      timeframe: document.getElementById('impTf').value,
-      start_date: document.getElementById('impStart').value,
-      days_back: 180,
-      include_funding: true
-    };
-    const r = await fetch('/api/import/historical', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+    const r = await fetch('/api/import/historical', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ exchange: document.getElementById('impExchange').value, timeframe: document.getElementById('impTf').value, start_date: document.getElementById('impStart').value, days_back: 180, include_funding: true })
+    });
     log.textContent = JSON.stringify(await r.json(), null, 2);
     await refreshStatus();
   } catch (err) { log.textContent = 'Error: ' + err; }
   btn.disabled = false;
 }
 
-async function runSimulation() {
-  const btn = document.getElementById('btnSim');
-  const sum = document.getElementById('simSummary');
-  btn.disabled = true; sum.textContent = 'Running controlled replay + stress test...';
+async function runPlanner() {
+  const btn = document.getElementById('btnPlanner'); const sum = document.getElementById('planSummary');
+  btn.disabled = true; sum.textContent = 'Running 2-Round Autonomous Planner (DEV -> Stability -> Frozen VAL -> Holdout)...';
   try {
-    const body = {
-      exchange: document.getElementById('simExchange').value,
-      timeframe: document.getElementById('simTf').value,
-      setup_family: document.getElementById('simFamily').value,
-      side: document.getElementById('simSide').value
-    };
-    const r = await fetch('/api/simulate/controlled-replay', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+    const r = await fetch('/api/planner/run', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ exchange: document.getElementById('planExchange').value, timeframe: document.getElementById('planTf').value })
+    });
     const d = await r.json();
     if (!r.ok) { sum.textContent = d.detail || JSON.stringify(d); btn.disabled = false; return; }
-    sum.textContent = `${d.exp_id} | Status: ${d.evidence_status}\nReason: ${d.status_reason}\nEligible Signals: ${d.eligible_signal_count} | Stress Expectancy: ${d.best_variant_stress_test.net_expectancy_r}R`;
-    document.getElementById('replayBody').innerHTML = d.controlled_replay_comparison.map(v => `
-      <tr>
-        <td><b>${v.label}</b></td>
-        <td>${v.metrics.filled_trades} / ${v.metrics.missed_fills}</td>
-        <td>${v.metrics.net_r}R</td>
-        <td>${v.metrics.net_expectancy_r}R</td>
-        <td>${v.metrics.profit_factor}</td>
-        <td>${v.metrics.t1_hit_rate}</td>
-        <td>${v.metrics.t2_hit_rate}</td>
-        <td>${v.metrics.sl_before_t1_rate}</td>
-        <td>${v.metrics.ambiguity_count}</td>
-      </tr>`).join('');
+    const rep = d.report;
+    sum.textContent = `${rep.run_id} COMPLETE!\nTested: ${rep.total_hypotheses_tested} hypotheses\nPromoted for Forward Paper: ${rep.promoted_for_forward_paper}\nOverlap Excluded: ${rep.overlap_excluded_count}`;
+    const pb = document.getElementById('planBody');
+    if (!rep.all_frozen_candidates.length) {
+      pb.innerHTML = '<tr><td colspan="6" style="color:#fcd34d">Zero hypotheses survived Round 1 DEV exploration on this dataset.</td></tr>';
+    } else {
+      pb.innerHTML = rep.all_frozen_candidates.map(c => {
+        const tm = c.trade_management;
+        const cls = c.evidence_status === 'FORWARD TESTING' ? 'ok' : (c.evidence_status === 'NEEDS MORE DATA' ? 'warn' : 'bad');
+        return `<tr>
+          <td><b>${c.setup_family} (${c.side})</b> • ${c.regime}<br><small style="color:#9ca3af">${tm.entry_mode} | SL:${tm.sl_mode} ${tm.sl_atr}ATR | T1:${tm.t1_r}R(${Math.round(tm.t1_partial_pct*100)}%) | T2:${tm.t2_r}R | ${tm.trail_mode}</small></td>
+          <td><span class="status-pill ${cls}">${c.evidence_status}</span><br><small style="color:#9ca3af">${c.reason}</small></td>
+          <td>${c.dev.net_r}R (PF ${c.dev.pf || c.dev.profit_factor})<br><small>Stab: ${c.stability.positive_neighbors}</small></td>
+          <td>${c.val.net_r}R (PF ${c.val.profit_factor})<br><small>${c.val.filled_trades} tr</small></td>
+          <td><b>${c.holdout.net_r}R</b> (PF ${c.holdout.profit_factor}, ${c.holdout.filled_trades} tr)<br><small>Stress: ${c.holdout_stress.net_expectancy_r}R</small></td>
+          <td>${c.evidence_status === 'FORWARD TESTING' ? `<a href="/api/export/rule-card/${c.exp_id}">JSON Card</a>` : '-'}</td>
+        </tr>`;
+      }).join('');
+    }
+    await refreshStatus();
+  } catch (err) { sum.textContent = 'Error: ' + err; }
+  btn.disabled = false;
+}
+
+async function runSimulation() {
+  const btn = document.getElementById('btnSim'); const sum = document.getElementById('simSummary');
+  btn.disabled = true; sum.textContent = 'Running manual replay...';
+  try {
+    const r = await fetch('/api/simulate/controlled-replay', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        exchange: document.getElementById('simExchange').value, timeframe: document.getElementById('simTf').value,
+        setup_family: document.getElementById('simFamily').value, side: document.getElementById('simSide').value,
+        regime: document.getElementById('simRegime').value
+      })
+    });
+    const d = await r.json();
+    sum.textContent = r.ok ? `${d.exp_id} | ${d.evidence_status}\n${d.status_reason}\nStress: ${d.best_variant_stress_test.net_expectancy_r}R` : (d.detail || JSON.stringify(d));
     await refreshStatus();
   } catch (err) { sum.textContent = 'Error: ' + err; }
   btn.disabled = false;
