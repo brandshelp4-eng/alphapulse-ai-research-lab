@@ -1,4 +1,4 @@
-"""Durable SQLite (WAL) storage for candles, funding, feed health, experiments, and restart state."""
+"""Durable SQLite (WAL) storage for candles, funding, feed health, experiments, planner runs, and restart state."""
 
 import os
 import json
@@ -44,7 +44,7 @@ class LabDatabase:
                     close REAL NOT NULL,
                     volume REAL NOT NULL DEFAULT 0.0,
                     taker_buy_volume REAL,
-                    source_mode TEXT NOT NULL,       -- 'BACKFILL' or 'LIVE'
+                    source_mode TEXT NOT NULL,
                     received_at_utc TEXT NOT NULL,
                     feed_delay_sec REAL,
                     PRIMARY KEY (exchange, symbol, timeframe, open_time_utc)
@@ -93,6 +93,19 @@ class LabDatabase:
                     created_at_utc TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS planner_runs (
+                    run_id TEXT PRIMARY KEY,
+                    exchange TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    total_hypotheses_tested INTEGER NOT NULL,
+                    promoted_count INTEGER NOT NULL,
+                    overlap_excluded_count INTEGER NOT NULL,
+                    report_json TEXT NOT NULL,
+                    report_markdown TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS lab_state (
                     state_key TEXT PRIMARY KEY,
                     state_value TEXT NOT NULL,
@@ -132,12 +145,6 @@ class LabDatabase:
         interval_ms: int,
         max_delay_sec: float = 120.0,
     ) -> Dict[str, Any]:
-        """
-        Inserts candles while detecting duplicates, gaps, and late arrivals.
-        Row tuple: (exchange, symbol, timeframe, open_time_utc, close_time_utc,
-                    open, high, low, close, volume, taker_buy_volume,
-                    source_mode, received_at_utc, feed_delay_sec)
-        """
         if not rows:
             return {"inserted": 0, "duplicates": 0, "gaps_detected": 0, "late_candles": 0}
 
@@ -164,7 +171,6 @@ class LabDatabase:
                 else:
                     duplicates += 1
 
-            # Audit gaps across stored candles for this series
             times = [
                 row["open_time_utc"]
                 for row in conn.execute(
@@ -216,26 +222,13 @@ class LabDatabase:
                         updated_at_utc = excluded.updated_at_utc
                     """,
                     (
-                        exchange,
-                        symbol,
-                        timeframe,
-                        last_row["close_time_utc"],
-                        last_row["received_at_utc"],
-                        delay,
-                        gaps,
-                        duplicates,
-                        late_candles,
-                        status,
-                        utc_now_iso(),
+                        exchange, symbol, timeframe, last_row["close_time_utc"],
+                        last_row["received_at_utc"], delay, gaps, duplicates,
+                        late_candles, status, utc_now_iso(),
                     ),
                 )
 
-        return {
-            "inserted": inserted,
-            "duplicates": duplicates,
-            "gaps_detected": gaps,
-            "late_candles": late_candles,
-        }
+        return {"inserted": inserted, "duplicates": duplicates, "gaps_detected": gaps, "late_candles": late_candles}
 
     def upsert_funding(self, rows: List[Tuple]) -> int:
         if not rows:
@@ -256,9 +249,8 @@ class LabDatabase:
 
     def get_candles_df(self, exchange: str, symbol: str, timeframe: str):
         import pandas as pd
-
         with self._connect() as conn:
-            df = pd.read_sql_query(
+            return pd.read_sql_query(
                 """
                 SELECT open_time_utc, close_time_utc, open, high, low, close,
                        volume, taker_buy_volume, source_mode, received_at_utc, feed_delay_sec
@@ -269,11 +261,9 @@ class LabDatabase:
                 conn,
                 params=(exchange, symbol, timeframe),
             )
-        return df
 
     def get_funding_df(self, exchange: str, symbol: str):
         import pandas as pd
-
         with self._connect() as conn:
             return pd.read_sql_query(
                 """
@@ -308,17 +298,9 @@ class LabDatabase:
 
     def save_experiment(
         self,
-        exp_id: str,
-        rule_version: str,
-        exchange: str,
-        symbol: str,
-        timeframe: str,
-        setup_family: str,
-        side: str,
-        evidence_status: str,
-        params: Dict[str, Any],
-        metrics: Dict[str, Any],
-        rule_card: Dict[str, Any],
+        exp_id: str, rule_version: str, exchange: str, symbol: str,
+        timeframe: str, setup_family: str, side: str, evidence_status: str,
+        params: Dict[str, Any], metrics: Dict[str, Any], rule_card: Dict[str, Any],
     ) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -329,26 +311,15 @@ class LabDatabase:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    exp_id,
-                    rule_version,
-                    exchange,
-                    symbol,
-                    timeframe,
-                    setup_family,
-                    side,
-                    evidence_status,
-                    json.dumps(params),
-                    json.dumps(metrics),
-                    json.dumps(rule_card),
-                    utc_now_iso(),
+                    exp_id, rule_version, exchange, symbol, timeframe, setup_family,
+                    side, evidence_status, json.dumps(params), json.dumps(metrics),
+                    json.dumps(rule_card), utc_now_iso(),
                 ),
             )
 
     def list_experiments(self, limit: int = 50) -> List[Dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM experiments ORDER BY created_at_utc DESC LIMIT ?", (limit,)
-            ).fetchall()
+            rows = conn.execute("SELECT * FROM experiments ORDER BY created_at_utc DESC LIMIT ?", (limit,)).fetchall()
             out = []
             for r in rows:
                 d = dict(r)
@@ -367,4 +338,46 @@ class LabDatabase:
             d["params"] = json.loads(d.pop("params_json"))
             d["metrics"] = json.loads(d.pop("metrics_json"))
             d["rule_card"] = json.loads(d.pop("rule_card_json"))
+            return d
+
+    def save_planner_run(
+        self,
+        run_id: str, exchange: str, symbol: str, timeframe: str,
+        total_tested: int, promoted_count: int, overlap_excluded_count: int,
+        report: Dict[str, Any], report_markdown: str,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO planner_runs (
+                    run_id, exchange, symbol, timeframe, total_hypotheses_tested,
+                    promoted_count, overlap_excluded_count, report_json, report_markdown, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id, exchange, symbol, timeframe, total_tested,
+                    promoted_count, overlap_excluded_count,
+                    json.dumps(report), report_markdown, utc_now_iso(),
+                ),
+            )
+
+    def list_planner_runs(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, exchange, symbol, timeframe, total_hypotheses_tested,
+                       promoted_count, overlap_excluded_count, created_at_utc
+                FROM planner_runs ORDER BY created_at_utc DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_planner_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            r = conn.execute("SELECT * FROM planner_runs WHERE run_id = ?", (run_id,)).fetchone()
+            if not r:
+                return None
+            d = dict(r)
+            d["report"] = json.loads(d.pop("report_json"))
             return d

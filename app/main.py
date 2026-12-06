@@ -1,12 +1,11 @@
-"""FastAPI Application & IST Dashboard API for AlphaPulse AI Research Lab — Phase 1."""
+"""FastAPI Application & IST Dashboard API for AlphaPulse AI Research Lab — Phase 2."""
 
 import os
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from app import PAPER_AND_RESEARCH_ONLY, __version__
@@ -17,6 +16,7 @@ from app.importers import (
     import_delta_india_history,
 )
 from app.live_collector import LiveCollectorService
+from app.planner import run_autonomous_planner
 from app.simulator import run_controlled_replay_experiment
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -29,6 +29,10 @@ def ms_to_ist(ms: Optional[int]) -> Optional[str]:
     return datetime.fromtimestamp(ms / 1000.0, tz=IST).strftime("%Y-%m-%d %H:%M IST")
 
 
+def _dump_model(model: BaseModel) -> dict:
+    return model.model_dump() if hasattr(model, "model_dump") else model.dict()
+
+
 def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bool] = None) -> FastAPI:
     db = LabDatabase(db_path or os.environ.get("LAB_DB_PATH", "./data/alphapulse_lab.db"))
     live_flag = (
@@ -38,7 +42,9 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
     )
     collector = LiveCollectorService(db, poll_interval_sec=60)
 
-    app = FastAPI(title="AlphaPulse AI Research Lab (Phase 1)", version=__version__)
+    app = FastAPI(title="AlphaPulse AI Research Lab (Phase 2)", version=__version__)
+    app.state.db = db
+    app.state.collector = collector
 
     @app.on_event("startup")
     async def _on_startup():
@@ -50,21 +56,25 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
     @app.on_event("shutdown")
     async def _on_shutdown():
         await collector.stop()
-    app.state.db = db
-    app.state.collector = collector
 
     class ImportRequest(BaseModel):
-        exchange: str = "BINANCE_UM"      # 'BINANCE_UM' | 'DELTA_INDIA'
-        timeframe: str = "4h"             # '5m' | '15m' | '1h' | '4h' | '1d'
-        start_date: str = "2024-01-01"    # Used for BINANCE_UM
-        days_back: int = 180              # Used for DELTA_INDIA
+        exchange: str = "BINANCE_UM"
+        timeframe: str = "4h"
+        start_date: str = "2024-01-01"
+        days_back: int = 180
         include_funding: bool = True
 
     class SimulateRequest(BaseModel):
-        exchange: str = "BINANCE_UM"      # 'BINANCE_UM' | 'DELTA_INDIA'
+        exchange: str = "BINANCE_UM"
         timeframe: str = "4h"
         setup_family: str = "EMA_PULLBACK"
-        side: str = "LONG"                # 'LONG' | 'SHORT'
+        side: str = "LONG"
+        regime: str = "ALL"
+
+    class PlannerRequest(BaseModel):
+        exchange: str = "BINANCE_UM"
+        timeframe: str = "4h"
+        max_overlap_jaccard: float = 0.60
 
     @app.get("/")
     def serve_dashboard():
@@ -107,36 +117,22 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         symbol = "BTCUSDT" if req.exchange == "BINANCE_UM" else "BTCUSD"
         df = db.get_candles_df(req.exchange, symbol, req.timeframe)
         if len(df) < 250:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Not enough candles for {req.exchange}:{symbol}:{req.timeframe} ({len(df)} found, need >= 250). Run Historical Import first.",
-            )
+            raise HTTPException(status_code=400, detail=f"Not enough candles ({len(df)} found, need >= 250). Run Historical Import first.")
 
         df_5m = db.get_candles_df(req.exchange, symbol, "5m") if req.timeframe != "5m" else None
         fdf = db.get_funding_df(req.exchange, symbol)
         funding_map = dict(zip(fdf["calc_time_utc"].astype(int), fdf["funding_rate"].astype(float))) if not fdf.empty else None
 
         result = run_controlled_replay_experiment(
-            df=df,
-            exchange=req.exchange,
-            symbol=symbol,
-            timeframe=req.timeframe,
-            setup_family=req.setup_family,
-            side=req.side,
-            df_5m=df_5m,
-            funding_map=funding_map,
+            df=df, exchange=req.exchange, symbol=symbol, timeframe=req.timeframe,
+            setup_family=req.setup_family, side=req.side, regime=req.regime,
+            df_5m=df_5m, funding_map=funding_map,
         )
 
         db.save_experiment(
-            exp_id=result["exp_id"],
-            rule_version=result["rule_version"],
-            exchange=req.exchange,
-            symbol=symbol,
-            timeframe=req.timeframe,
-            setup_family=req.setup_family,
-            side=req.side,
-            evidence_status=result["evidence_status"],
-            params=(req.model_dump() if hasattr(req, 'model_dump') else req.dict()),
+            exp_id=result["exp_id"], rule_version=result["rule_version"], exchange=req.exchange,
+            symbol=symbol, timeframe=req.timeframe, setup_family=req.setup_family,
+            side=req.side, evidence_status=result["evidence_status"], params=_dump_model(req),
             metrics={
                 "eligible_signal_count": result["eligible_signal_count"],
                 "controlled_replay_comparison": result["controlled_replay_comparison"],
@@ -146,9 +142,56 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         )
         return result
 
+    @app.post("/api/planner/run")
+    def trigger_autonomous_planner(req: PlannerRequest):
+        symbol = "BTCUSDT" if req.exchange == "BINANCE_UM" else "BTCUSD"
+        df = db.get_candles_df(req.exchange, symbol, req.timeframe)
+        if len(df) < 460:
+            raise HTTPException(status_code=400, detail=f"Need >= 460 candles for DEV/VAL/Holdout split ({len(df)} found). Import more history first.")
+
+        df_5m = db.get_candles_df(req.exchange, symbol, "5m") if req.timeframe != "5m" else None
+        fdf = db.get_funding_df(req.exchange, symbol)
+        funding_map = dict(zip(fdf["calc_time_utc"].astype(int), fdf["funding_rate"].astype(float))) if not fdf.empty else None
+
+        out = run_autonomous_planner(
+            df=df, exchange=req.exchange, symbol=symbol, timeframe=req.timeframe,
+            df_5m=df_5m, funding_map=funding_map, max_overlap_jaccard=req.max_overlap_jaccard,
+        )
+        rep = out["report"]
+        md = out["report_markdown"]
+
+        # Persist planner run & each promoted candidate's rule card
+        db.save_planner_run(
+            run_id=rep["run_id"], exchange=req.exchange, symbol=symbol, timeframe=req.timeframe,
+            total_tested=rep["total_hypotheses_tested"], promoted_count=rep["promoted_for_forward_paper"],
+            overlap_excluded_count=rep["overlap_excluded_count"], report=rep, report_markdown=md,
+        )
+        for cand in rep["promoted_candidates"]:
+            db.save_experiment(
+                exp_id=cand["exp_id"], rule_version="v2.0.0", exchange=req.exchange, symbol=symbol,
+                timeframe=req.timeframe, setup_family=cand["setup_family"], side=cand["side"],
+                evidence_status=cand["evidence_status"], params=cand["trade_management"],
+                metrics={"dev": cand["dev"], "val": cand["val"], "holdout": cand["holdout"], "stress": cand["holdout_stress"]},
+                rule_card=cand["rule_card"],
+            )
+        return {"report": rep, "report_markdown": md}
+
+    @app.get("/api/planner/runs")
+    def list_planner_runs():
+        return {"runs": db.list_planner_runs(limit=20)}
+
+    @app.get("/api/planner/report/{run_id}")
+    def download_planner_report(run_id: str, fmt: str = "md"):
+        run = db.get_planner_run(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Planner run not found")
+        if fmt == "json":
+            return JSONResponse(content=run["report"], headers={"Content-Disposition": f'attachment; filename="{run_id}_report.json"'})
+        return PlainTextResponse(content=run["report_markdown"], headers={"Content-Disposition": f'attachment; filename="{run_id}_report.md"'})
+
     @app.get("/api/experiments")
     def list_experiments():
-        return {"experiments": db.list_experiments(limit=30)}
+        return {"experiments": db.list_experiments(limit=40)}
 
     @app.get("/api/export/rule-card/{exp_id}")
     def export_rule_card(exp_id: str):
