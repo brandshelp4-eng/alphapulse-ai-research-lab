@@ -1,0 +1,231 @@
+"""Independent Historical Data Importers for Binance USD-M (BTCUSDT) & Delta Exchange India (BTCUSD)."""
+
+import io
+import time
+import zipfile
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List
+
+import pandas as pd
+import requests
+
+from app.db import LabDatabase, utc_now_iso
+
+TF_MS = {
+    "5m": 5 * 60 * 1000,
+    "15m": 15 * 60 * 1000,
+    "1h": 60 * 60 * 1000,
+    "4h": 4 * 60 * 60 * 1000,
+    "1d": 24 * 60 * 60 * 1000,
+}
+
+DELTA_RESOLUTION = {
+    "5m": "5m",
+    "15m": "15m",
+    "1h": "1h",
+    "4h": "4h",
+    "1d": "1d",
+}
+
+
+def _parse_binance_csv(raw_bytes: bytes) -> pd.DataFrame:
+    cols = [
+        "open_time", "open", "high", "low", "close", "volume",
+        "close_time", "quote_volume", "count",
+        "taker_buy_volume", "taker_buy_quote_volume", "ignore",
+    ]
+    first_line = raw_bytes.splitlines()[0].decode("utf-8", errors="ignore")
+    has_header = not first_line.split(",")[0].strip().isdigit()
+    df = pd.read_csv(
+        io.BytesIO(raw_bytes),
+        header=0 if has_header else None,
+        names=None if has_header else cols,
+    )
+    df.columns = cols[: len(df.columns)]
+    for c in ["open_time", "open", "high", "low", "close", "volume", "taker_buy_volume"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df.dropna(subset=["open_time", "close"])
+
+
+def import_binance_um_history(
+    db: LabDatabase,
+    symbol: str = "BTCUSDT",
+    timeframe: str = "4h",
+    start_date: str = "2021-01-01",
+    end_date: str = None,
+) -> Dict[str, Any]:
+    """
+    Imports genuine Binance USD-M Perpetual Futures historical candles from data.binance.vision
+    (no US-IP block) and stores them with source_mode='BACKFILL'.
+    """
+    if timeframe not in TF_MS:
+        raise ValueError(f"Unsupported timeframe: {timeframe}")
+
+    interval_ms = TF_MS[timeframe]
+    start_utc = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    end_utc = (
+        datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        if end_date
+        else datetime.now(timezone.utc)
+    )
+
+    session = requests.Session()
+    frames: List[pd.DataFrame] = []
+
+    # Monthly archives
+    cur = datetime(start_utc.year, start_utc.month, 1, tzinfo=timezone.utc)
+    cur_month_start = datetime(end_utc.year, end_utc.month, 1, tzinfo=timezone.utc)
+    while cur < cur_month_start:
+        ym = cur.strftime("%Y-%m")
+        url = f"https://data.binance.vision/data/futures/um/monthly/klines/{symbol}/{timeframe}/{symbol}-{timeframe}-{ym}.zip"
+        resp = session.get(url, timeout=25)
+        if resp.status_code == 200:
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                frames.append(_parse_binance_csv(zf.read(zf.namelist()[0])))
+        cur = datetime(cur.year + (cur.month == 12), (cur.month % 12) + 1, 1, tzinfo=timezone.utc)
+
+    # Daily archives for current month
+    day_cur = max(cur_month_start, start_utc)
+    while day_cur <= end_utc:
+        ymd = day_cur.strftime("%Y-%m-%d")
+        url = f"https://data.binance.vision/data/futures/um/daily/klines/{symbol}/{timeframe}/{symbol}-{timeframe}-{ymd}.zip"
+        resp = session.get(url, timeout=20)
+        if resp.status_code == 200:
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                frames.append(_parse_binance_csv(zf.read(zf.namelist()[0])))
+        day_cur += timedelta(days=1)
+
+    if not frames:
+        return {"exchange": "BINANCE_UM", "symbol": symbol, "timeframe": timeframe, "inserted": 0, "note": "No archives fetched"}
+
+    df = pd.concat(frames, ignore_index=True)
+    now_ms = int(time.time() * 1000)
+    start_ms = int(start_utc.timestamp() * 1000)
+    df["open_time"] = df["open_time"].astype("int64")
+    df["close_time_exact"] = df["open_time"] + interval_ms
+    df = df[(df["open_time"] >= start_ms) & (df["close_time_exact"] <= now_ms)]
+    df = df.drop_duplicates(subset=["open_time"]).sort_values("open_time")
+
+    rec_iso = utc_now_iso()
+    rows = [
+        (
+            "BINANCE_UM",
+            symbol,
+            timeframe,
+            int(r.open_time),
+            int(r.close_time_exact),
+            float(r.open),
+            float(r.high),
+            float(r.low),
+            float(r.close),
+            float(r.volume),
+            float(r.taker_buy_volume) if pd.notna(r.taker_buy_volume) else None,
+            "BACKFILL",
+            rec_iso,
+            None,
+        )
+        for r in df.itertuples(index=False)
+    ]
+
+    stats = db.upsert_candles(rows, "BINANCE_UM", symbol, timeframe, interval_ms)
+    db.set_state(f"last_backfill:BINANCE_UM:{symbol}:{timeframe}", {"end_date": end_utc.strftime("%Y-%m-%d"), "stats": stats})
+    return {"exchange": "BINANCE_UM", "symbol": symbol, "timeframe": timeframe, **stats}
+
+
+def import_binance_funding_history(
+    db: LabDatabase,
+    symbol: str = "BTCUSDT",
+    start_date: str = "2021-01-01",
+) -> Dict[str, Any]:
+    """Imports historical 8-hour funding rates from data.binance.vision."""
+    start_utc = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    end_utc = datetime.now(timezone.utc)
+    session = requests.Session()
+    rec_iso = utc_now_iso()
+    rows = []
+
+    cur = datetime(start_utc.year, start_utc.month, 1, tzinfo=timezone.utc)
+    end_m = datetime(end_utc.year, end_utc.month, 1, tzinfo=timezone.utc)
+    while cur <= end_m:
+        ym = cur.strftime("%Y-%m")
+        url = f"https://data.binance.vision/data/futures/um/monthly/fundingRate/{symbol}/{symbol}-fundingRate-{ym}.zip"
+        resp = session.get(url, timeout=25)
+        if resp.status_code == 200:
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                fdf = pd.read_csv(io.BytesIO(zf.read(zf.namelist()[0])))
+                fdf.columns = [c.strip().lower() for c in fdf.columns]
+                for r in fdf.itertuples(index=False):
+                    # Round calc_time to nearest minute (handles millisecond jitter)
+                    calc_ms = int(round(int(r.calc_time) / 60000.0) * 60000)
+                    rows.append(("BINANCE_UM", symbol, calc_ms, float(r.last_funding_rate), "BACKFILL", rec_iso))
+        cur = datetime(cur.year + (cur.month == 12), (cur.month % 12) + 1, 1, tzinfo=timezone.utc)
+
+    inserted = db.upsert_funding(rows)
+    return {"exchange": "BINANCE_UM", "symbol": symbol, "funding_inserted": inserted}
+
+
+def import_delta_india_history(
+    db: LabDatabase,
+    symbol: str = "BTCUSD",
+    timeframe: str = "4h",
+    days_back: int = 180,
+) -> Dict[str, Any]:
+    """
+    Independently imports Delta Exchange India BTCUSD perpetual candles via public REST API.
+    Stored strictly under exchange='DELTA_INDIA' so Delta setups are validated on Delta data only.
+    """
+    if timeframe not in DELTA_RESOLUTION:
+        raise ValueError(f"Unsupported timeframe for Delta India: {timeframe}")
+
+    interval_ms = TF_MS[timeframe]
+    interval_sec = interval_ms // 1000
+    now_sec = int(time.time())
+    start_sec = now_sec - days_back * 86400
+    # Delta returns max ~2000 candles per call; chunk safely at 1500 candles
+    chunk_sec = interval_sec * 1500
+
+    session = requests.Session()
+    rec_iso = utc_now_iso()
+    rows = []
+
+    cur_start = start_sec
+    while cur_start < now_sec:
+        cur_end = min(cur_start + chunk_sec, now_sec)
+        url = "https://api.india.delta.exchange/v2/history/candles"
+        params = {
+            "resolution": DELTA_RESOLUTION[timeframe],
+            "symbol": symbol,
+            "start": cur_start,
+            "end": cur_end,
+        }
+        resp = session.get(url, params=params, timeout=20)
+        if resp.status_code == 200:
+            payload = resp.json()
+            for item in payload.get("result", []) or []:
+                open_ms = int(item["time"]) * 1000
+                close_ms = open_ms + interval_ms
+                if close_ms <= now_sec * 1000:
+                    rows.append(
+                        (
+                            "DELTA_INDIA",
+                            symbol,
+                            timeframe,
+                            open_ms,
+                            close_ms,
+                            float(item["open"]),
+                            float(item["high"]),
+                            float(item["low"]),
+                            float(item["close"]),
+                            float(item.get("volume", 0.0)),
+                            None,  # Delta public candles do not expose taker_buy_volume
+                            "BACKFILL",
+                            rec_iso,
+                            None,
+                        )
+                    )
+        cur_start = cur_end + interval_sec
+        time.sleep(0.15)
+
+    stats = db.upsert_candles(rows, "DELTA_INDIA", symbol, timeframe, interval_ms)
+    db.set_state(f"last_backfill:DELTA_INDIA:{symbol}:{timeframe}", {"days_back": days_back, "stats": stats})
+    return {"exchange": "DELTA_INDIA", "symbol": symbol, "timeframe": timeframe, **stats}
