@@ -141,7 +141,7 @@ async function refreshStatus() {
   const r = await fetch('/api/status');
   const d = await r.json();
   document.getElementById('serverMeta').textContent =
-    `v${d.version} | Server IST: ${d.server_time_ist} | Restarts: ${d.restart_count} | Live Collector: ${d.live_collector_enabled ? 'ON' : 'OFF'}`;
+    `v${d.version} | DB: ${d.db_backend || 'SQLITE'} | Server IST: ${d.server_time_ist} | Restarts: ${d.restart_count} | Live Collector: ${d.live_collector_enabled ? 'ON' : 'OFF'}`;
   const tbody = document.getElementById('coverageBody');
   if (!d.coverage.length) {
     tbody.innerHTML = '<tr><td colspan="7" style="color:#9ca3af">No candles imported yet. Use Panel 1 first.</td></tr>';
