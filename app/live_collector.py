@@ -1,4 +1,4 @@
-"""Always-On Live Closed-Candle Collector with Feed Delay Tracking & Restart Recovery."""
+"""Always-On Live Closed-Candle Collector + Automatic Forward Paper Validation Trigger."""
 
 import asyncio
 import time
@@ -8,15 +8,10 @@ import httpx
 
 from app.db import LabDatabase, utc_now_iso
 from app.importers import TF_MS
+from app.paper_validator import evaluate_all_trials
 
 
 class LiveCollectorService:
-    """
-    Continuously collects newly closed candles from Binance USD-M (BTCUSDT)
-    and Delta Exchange India (BTCUSD) independently, tagging source_mode='LIVE'
-    and measuring exact feed_delay_sec = received_time - candle_close_time.
-    """
-
     def __init__(self, db: LabDatabase, poll_interval_sec: int = 60):
         self.db = db
         self.poll_interval_sec = poll_interval_sec
@@ -26,31 +21,32 @@ class LiveCollectorService:
     async def poll_once(self) -> List[Dict[str, Any]]:
         results = []
         async with httpx.AsyncClient(timeout=15.0) as client:
-            # 1. Delta Exchange India BTCUSD Perpetual (15m, 1h, 4h)
             for tf in ["15m", "1h", "4h"]:
                 try:
-                    res = await self._poll_delta(client, "BTCUSD", tf)
-                    results.append(res)
+                    results.append(await self._poll_delta(client, "BTCUSD", tf))
                 except Exception as exc:
                     results.append({"exchange": "DELTA_INDIA", "symbol": "BTCUSD", "timeframe": tf, "error": str(exc)})
-
-            # 2. Binance USD-M BTCUSDT Perpetual (15m, 1h, 4h) via public data-api mirror
             for tf in ["15m", "1h", "4h"]:
                 try:
-                    res = await self._poll_binance(client, "BTCUSDT", tf)
-                    results.append(res)
+                    results.append(await self._poll_binance(client, "BTCUSDT", tf))
                 except Exception as exc:
                     results.append({"exchange": "BINANCE_UM", "symbol": "BTCUSDT", "timeframe": tf, "error": str(exc)})
 
-        self.db.set_state("live_collector_last_poll", {"utc": utc_now_iso(), "results": results})
+        # Automatically step forward paper trials on any newly closed live candles
+        paper_summary = {}
+        try:
+            paper_summary = evaluate_all_trials(self.db)
+        except Exception as exc:
+            paper_summary = {"error": str(exc)}
+
+        self.db.set_state("live_collector_last_poll", {"utc": utc_now_iso(), "results": results, "paper_eval": paper_summary})
         return results
 
     async def _poll_delta(self, client: httpx.AsyncClient, symbol: str, tf: str) -> Dict[str, Any]:
         interval_ms = TF_MS[tf]
         now_sec = int(time.time())
         start_sec = now_sec - (interval_ms // 1000) * 6
-        url = "https://api.india.delta.exchange/v2/history/candles"
-        resp = await client.get(url, params={"resolution": tf, "symbol": symbol, "start": start_sec, "end": now_sec})
+        resp = await client.get("https://api.india.delta.exchange/v2/history/candles", params={"resolution": tf, "symbol": symbol, "start": start_sec, "end": now_sec})
         resp.raise_for_status()
         now_ms = int(time.time() * 1000)
         rec_iso = utc_now_iso()
@@ -59,19 +55,12 @@ class LiveCollectorService:
             open_ms = int(item["time"]) * 1000
             close_ms = open_ms + interval_ms
             if close_ms <= now_ms:
-                delay_sec = round((now_ms - close_ms) / 1000.0, 2)
-                rows.append((
-                    "DELTA_INDIA", symbol, tf, open_ms, close_ms,
-                    float(item["open"]), float(item["high"]), float(item["low"]), float(item["close"]),
-                    float(item.get("volume", 0.0)), None, "LIVE", rec_iso, delay_sec
-                ))
-        stats = self.db.upsert_candles(rows, "DELTA_INDIA", symbol, tf, interval_ms)
-        return {"exchange": "DELTA_INDIA", "symbol": symbol, "timeframe": tf, **stats}
+                rows.append(("DELTA_INDIA", symbol, tf, open_ms, close_ms, float(item["open"]), float(item["high"]), float(item["low"]), float(item["close"]), float(item.get("volume", 0.0)), None, "LIVE", rec_iso, round((now_ms - close_ms) / 1000.0, 2)))
+        return {"exchange": "DELTA_INDIA", "symbol": symbol, "timeframe": tf, **self.db.upsert_candles(rows, "DELTA_INDIA", symbol, tf, interval_ms)}
 
     async def _poll_binance(self, client: httpx.AsyncClient, symbol: str, tf: str) -> Dict[str, Any]:
         interval_ms = TF_MS[tf]
-        url = "https://fapi.binance.com/fapi/v1/klines"
-        resp = await client.get(url, params={"symbol": symbol, "interval": tf, "limit": 6})
+        resp = await client.get("https://fapi.binance.com/fapi/v1/klines", params={"symbol": symbol, "interval": tf, "limit": 6})
         resp.raise_for_status()
         now_ms = int(time.time() * 1000)
         rec_iso = utc_now_iso()
@@ -80,14 +69,8 @@ class LiveCollectorService:
             open_ms = int(k[0])
             close_ms = open_ms + interval_ms
             if close_ms <= now_ms:
-                delay_sec = round((now_ms - close_ms) / 1000.0, 2)
-                rows.append((
-                    "BINANCE_UM", symbol, tf, open_ms, close_ms,
-                    float(k[1]), float(k[2]), float(k[3]), float(k[4]),
-                    float(k[5]), float(k[9]), "LIVE", rec_iso, delay_sec
-                ))
-        stats = self.db.upsert_candles(rows, "BINANCE_UM", symbol, tf, interval_ms)
-        return {"exchange": "BINANCE_UM", "symbol": symbol, "timeframe": tf, **stats}
+                rows.append(("BINANCE_UM", symbol, tf, open_ms, close_ms, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5]), float(k[9]), "LIVE", rec_iso, round((now_ms - close_ms) / 1000.0, 2)))
+        return {"exchange": "BINANCE_UM", "symbol": symbol, "timeframe": tf, **self.db.upsert_candles(rows, "BINANCE_UM", symbol, tf, interval_ms)}
 
     async def _loop(self) -> None:
         while self._running:

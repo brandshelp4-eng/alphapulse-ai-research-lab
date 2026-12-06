@@ -1,3 +1,3 @@
-"""AlphaPulse AI Research Lab — Phase 3A (Supabase PostgreSQL Permanent Cloud Vault)."""
-__version__ = "2.1.0-phase3a-postgres"
+"""AlphaPulse AI Research Lab — Phase 3B (Complete: Postgres + Ongoing Live Forward Paper Validator)."""
+__version__ = "3.0.0-phase3b"
 PAPER_AND_RESEARCH_ONLY = True

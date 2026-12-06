@@ -1,4 +1,4 @@
-"""FastAPI Application & IST Dashboard API for AlphaPulse AI Research Lab — Phase 2."""
+"""FastAPI Application & IST Dashboard API for AlphaPulse AI Research Lab — Phase 3B Complete."""
 
 import os
 from datetime import datetime, timezone, timedelta
@@ -16,6 +16,7 @@ from app.importers import (
     import_delta_india_history,
 )
 from app.live_collector import LiveCollectorService
+from app.paper_validator import evaluate_all_trials, sync_enrolled_trials
 from app.planner import run_autonomous_planner
 from app.simulator import run_controlled_replay_experiment
 
@@ -42,7 +43,7 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
     )
     collector = LiveCollectorService(db, poll_interval_sec=60)
 
-    app = FastAPI(title="AlphaPulse AI Research Lab (Phase 2)", version=__version__)
+    app = FastAPI(title="AlphaPulse AI Research Lab (Phase 3B)", version=__version__)
     app.state.db = db
     app.state.collector = collector
 
@@ -50,6 +51,10 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
     async def _on_startup():
         restarts = int(db.get_state("restart_count", 0)) + 1
         db.set_state("restart_count", restarts)
+        try:
+            sync_enrolled_trials(db)
+        except Exception:
+            pass
         if live_flag:
             collector.start()
 
@@ -60,7 +65,7 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
     class ImportRequest(BaseModel):
         exchange: str = "BINANCE_UM"
         timeframe: str = "4h"
-        start_date: str = "2024-01-01"
+        start_date: str = "2023-01-01"
         days_back: int = 180
         include_funding: bool = True
 
@@ -129,7 +134,6 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             setup_family=req.setup_family, side=req.side, regime=req.regime,
             df_5m=df_5m, funding_map=funding_map,
         )
-
         db.save_experiment(
             exp_id=result["exp_id"], rule_version=result["rule_version"], exchange=req.exchange,
             symbol=symbol, timeframe=req.timeframe, setup_family=req.setup_family,
@@ -141,6 +145,7 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             },
             rule_card=result["rule_card"],
         )
+        sync_enrolled_trials(db)
         return result
 
     @app.post("/api/planner/run")
@@ -161,7 +166,6 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         rep = out["report"]
         md = out["report_markdown"]
 
-        # Persist planner run & each promoted candidate's rule card
         db.save_planner_run(
             run_id=rep["run_id"], exchange=req.exchange, symbol=symbol, timeframe=req.timeframe,
             total_tested=rep["total_hypotheses_tested"], promoted_count=rep["promoted_for_forward_paper"],
@@ -169,12 +173,13 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         )
         for cand in rep["promoted_candidates"]:
             db.save_experiment(
-                exp_id=cand["exp_id"], rule_version="v2.0.0", exchange=req.exchange, symbol=symbol,
+                exp_id=cand["exp_id"], rule_version="v3.0.0", exchange=req.exchange, symbol=symbol,
                 timeframe=req.timeframe, setup_family=cand["setup_family"], side=cand["side"],
                 evidence_status=cand["evidence_status"], params=cand["trade_management"],
                 metrics={"dev": cand["dev"], "val": cand["val"], "holdout": cand["holdout"], "stress": cand["holdout_stress"]},
                 rule_card=cand["rule_card"],
             )
+        sync_enrolled_trials(db)
         return {"report": rep, "report_markdown": md}
 
     @app.get("/api/planner/runs")
@@ -190,6 +195,47 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             return JSONResponse(content=run["report"], headers={"Content-Disposition": f'attachment; filename="{run_id}_report.json"'})
         return PlainTextResponse(content=run["report_markdown"], headers={"Content-Disposition": f'attachment; filename="{run_id}_report.md"'})
 
+    @app.get("/api/paper/trials")
+    def get_paper_trials():
+        sync_enrolled_trials(db)
+        trials = db.list_paper_trials()
+        for t in trials:
+            t["last_evaluated_ist"] = ms_to_ist(t.get("last_evaluated_close_ms"))
+        return {"trials": trials}
+
+    @app.get("/api/paper/trades")
+    def get_paper_trades():
+        return {"trades": db.list_paper_trades(limit=100)}
+
+    @app.post("/api/paper/evaluate-now")
+    def trigger_paper_eval():
+        return evaluate_all_trials(db)
+
+    @app.get("/api/handoff/approved-cards")
+    def live_app_handoff(include_forward_testing: bool = True):
+        """Clean JSON endpoint for your future Live Trade Capture App."""
+        sync_enrolled_trials(db)
+        trials = db.list_paper_trials()
+        allowed = {"PAPER APPROVED", "FORWARD TESTING"} if include_forward_testing else {"PAPER APPROVED"}
+        cards = [
+            {
+                "exp_id": t["exp_id"],
+                "evidence_status": t["evidence_status"],
+                "live_state": t["current_state"],
+                "live_levels": t["state_details"],
+                "rule_card": t["rule_card"],
+            }
+            for t in trials
+            if t["evidence_status"] in allowed
+        ]
+        return {
+            "schema": "alphapulse_live_handoff_v1",
+            "paper_and_research_only": True,
+            "approved_only_count": sum(1 for c in cards if c["evidence_status"] == "PAPER APPROVED"),
+            "forward_testing_count": sum(1 for c in cards if c["evidence_status"] == "FORWARD TESTING"),
+            "cards": cards,
+        }
+
     @app.get("/api/experiments")
     def list_experiments():
         return {"experiments": db.list_experiments(limit=40)}
@@ -199,10 +245,7 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         exp = db.get_experiment(exp_id)
         if not exp:
             raise HTTPException(status_code=404, detail="Experiment not found")
-        return JSONResponse(
-            content=exp["rule_card"],
-            headers={"Content-Disposition": f'attachment; filename="{exp_id}_rule_card.json"'},
-        )
+        return JSONResponse(content=exp["rule_card"], headers={"Content-Disposition": f'attachment; filename="{exp_id}_rule_card.json"'})
 
     return app
 
