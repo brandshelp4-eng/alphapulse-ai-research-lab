@@ -3,7 +3,7 @@ Phase 3C.1: Resilient Live Collector with HTTP 418/429 Cooldown Backoff & Bullet
 Fixes from Independent Audit:
   1. Wraps _loop() in try/except so transient storage or network errors NEVER kill the collector.
   2. Per-venue HTTP 429/418 exponential backoff & Retry-After cooldown (prevents Binance 418 ban storms).
-  3. Default 180s poll interval (gentle on shared Render IP) + live heartbeat reporting for /api/health.
+  3. Default 60s poll interval (<120s freshness limit, gentle staggered calls) + catch-up (>300s) BACKFILL classification.
 """
 
 import asyncio
@@ -18,7 +18,7 @@ from app.paper_validator import evaluate_all_trials
 
 
 class LiveCollectorService:
-    def __init__(self, db: LabDatabase, poll_interval_sec: int = 180):
+    def __init__(self, db: LabDatabase, poll_interval_sec: int = 60):
         self.db = db
         self.poll_interval_sec = poll_interval_sec
         self._running = False
@@ -89,6 +89,7 @@ class LiveCollectorService:
                         try:
                             results.append(await self._poll_binance(client, "BTCUSDT", tf))
                             self._reset_backoff("BINANCE_UM")
+                            await asyncio.sleep(0.25)
                         except httpx.HTTPStatusError as exc:
                             if exc.response.status_code in (418, 429, 451):
                                 w = self._trigger_cooldown("BINANCE_UM", exc.response.headers.get("Retry-After"))
@@ -168,7 +169,9 @@ class LiveCollectorService:
             open_ms = int(item["time"]) * 1000
             close_ms = open_ms + interval_ms
             if close_ms <= now_ms:
-                rows.append(("DELTA_INDIA", symbol, tf, open_ms, close_ms, float(item["open"]), float(item["high"]), float(item["low"]), float(item["close"]), float(item.get("volume", 0.0)), None, "LIVE", rec_iso, round((now_ms - close_ms) / 1000.0, 2)))
+                delay_sec = round((now_ms - close_ms) / 1000.0, 2)
+                src_mode, stored_delay = ("LIVE", delay_sec) if delay_sec <= 300.0 else ("BACKFILL", None)
+                rows.append(("DELTA_INDIA", symbol, tf, open_ms, close_ms, float(item["open"]), float(item["high"]), float(item["low"]), float(item["close"]), float(item.get("volume", 0.0)), None, src_mode, rec_iso, stored_delay))
         stats = await asyncio.to_thread(self.db.upsert_candles, rows, "DELTA_INDIA", symbol, tf, interval_ms)
         return {"exchange": "DELTA_INDIA", "symbol": symbol, "timeframe": tf, **stats}
 
@@ -183,7 +186,9 @@ class LiveCollectorService:
             open_ms = int(k[0])
             close_ms = open_ms + interval_ms
             if close_ms <= now_ms:
-                rows.append(("BINANCE_UM", symbol, tf, open_ms, close_ms, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5]), float(k[9]), "LIVE", rec_iso, round((now_ms - close_ms) / 1000.0, 2)))
+                delay_sec = round((now_ms - close_ms) / 1000.0, 2)
+                src_mode, stored_delay = ("LIVE", delay_sec) if delay_sec <= 300.0 else ("BACKFILL", None)
+                rows.append(("BINANCE_UM", symbol, tf, open_ms, close_ms, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5]), float(k[9]), src_mode, rec_iso, stored_delay))
         stats = await asyncio.to_thread(self.db.upsert_candles, rows, "BINANCE_UM", symbol, tf, interval_ms)
         return {"exchange": "BINANCE_UM", "symbol": symbol, "timeframe": tf, **stats}
 
