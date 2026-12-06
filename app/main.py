@@ -88,6 +88,7 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             row["last_close_ist"] = ms_to_ist(row.get("last_close_ms"))
         return {
             "version": __version__,
+            "db_backend": db.backend,
             "paper_and_research_only": PAPER_AND_RESEARCH_ONLY,
             "real_order_routing_enabled": False,
             "server_time_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),

@@ -1,3 +1,3 @@
-"""AlphaPulse AI Research Lab — Phase 2 (Autonomous AI Planner + Flexible Grammar)."""
-__version__ = "2.0.0-phase2"
+"""AlphaPulse AI Research Lab — Phase 3A (Supabase PostgreSQL Permanent Cloud Vault)."""
+__version__ = "2.1.0-phase3a-postgres"
 PAPER_AND_RESEARCH_ONLY = True
