@@ -47,7 +47,9 @@
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
       <h2 style="margin:0;">Ongoing Live Forward Paper Validator (Phase 3B)</h2>
       <div style="display:flex;gap:10px;align-items:center;">
-        <a href="/api/handoff/approved-cards" target="_blank" style="font-size:12px;font-weight:600;">Live App Handoff JSON ↗</a>
+        <a href="/api/handoff/approved-cards" target="_blank" style="font-size:12px;font-weight:600;">Handoff JSON ↗</a>
+        <a href="/api/reports/monthly" target="_blank" style="font-size:12px;font-weight:600;">Monthly Report ↗</a>
+        <a href="/api/backup/export" style="font-size:12px;font-weight:600;">Backup ⬇</a>
         <button id="btnPaper" class="green-btn" style="width:auto;margin:0;padding:6px 12px;" onclick="runPaperEval()">Evaluate Forward Paper Now</button>
       </div>
     </div>
@@ -151,7 +153,9 @@ async function refreshStatus() {
 
   const ap = d.autopilot_status || {};
   const lr = d.last_auto_research ? ` | Last Weekly Run: ${d.last_auto_research.utc}` : '';
-  document.getElementById('autoMeta').textContent = `Auto-Pilot [${ap.job || 'IDLE'}]: ${ap.detail || 'Ready'}${lr}`;
+  const lm = d.live_microstructure || {};
+  const bMark = lm.BINANCE_UM && lm.BINANCE_UM.mark_price ? ` | BTC Mark: $${lm.BINANCE_UM.mark_price} (Fund: ${lm.BINANCE_UM.last_funding_rate_pct}%)` : '';
+  document.getElementById('autoMeta').textContent = `Auto-Pilot [${ap.job || 'IDLE'}]: ${ap.detail || 'Ready'}${lr}${bMark}`;
 
   const tbody = document.getElementById('coverageBody');
   tbody.innerHTML = !d.coverage.length
@@ -185,7 +189,7 @@ async function refreshStatus() {
   const rb = document.getElementById('runsBody');
   rb.innerHTML = !rd.runs.length
     ? '<tr><td colspan="5" style="color:#9ca3af">No planner runs yet.</td></tr>'
-    : rd.runs.map(x => `<tr><td><b>${x.run_id}</b></td><td>${x.exchange} ${x.symbol} ${x.timeframe}</td><td>${x.total_hypotheses_tested} tested • <b>${x.promoted_count} promoted</b> • ${x.overlap_excluded_count} overlap</td><td>${x.created_at_utc}</td><td><a href="/api/planner/report/${x.run_id}?fmt=md">Report (.md)</a> | <a href="/api/planner/report/${x.run_id}?fmt=json">JSON</a></td></tr>`).join('');
+    : rd.runs.map(x => `<tr><td><b>${x.run_id}</b></td><td>${x.exchange} ${x.symbol} ${x.timeframe}</td><td>${x.total_hypotheses_tested} tested • <b>${x.promoted_count} promoted</b> • ${x.overlap_excluded_count} overlap</td><td>${x.created_at_utc}</td><td><a href="/api/planner/report/${x.run_id}?fmt=md">.md</a> | <a href="/api/planner/report/${x.run_id}?fmt=csv">CSV</a> | <a href="/api/planner/report/${x.run_id}?fmt=json">JSON</a></td></tr>`).join('');
 }
 
 async function runPaperEval() {
