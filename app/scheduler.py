@@ -1,27 +1,27 @@
 """
-Phase 3C (Deep-Audited): Hands-Free Auto-Pilot Scheduler.
-Fixes Verified:
-  1. asyncio.Lock prevents overlapping cycles if bootstrap/research exceeds check_interval_sec.
-  2. Render Free 512MB RAM Protection: 15m lookback capped to 6 months (~18k bars) + gc.collect()
-     after every timeframe so memory stays flat and never OOM-restarts.
-  3. Persists last_auto_research & autopilot_status in Supabase across restarts.
+Phase 4 (Deep-Audited): Hands-Free Auto-Pilot Scheduler + Auto Gap-Recovery.
+  1. Auto-Bootstraps missing historical data (15m, 1h, 4h, 1d) for Binance & Delta India.
+  2. Auto Gap-Recovery: detects gap_count > 0 in feed_health and automatically runs a targeted
+     recent backfill to heal missing candles.
+  3. Runs Weekly Auto-Research across all 4 timeframes every 7 days with asyncio.Lock + gc.collect().
 """
 
 import asyncio
 import gc
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
 from app.db import LabDatabase, utc_now_iso
 from app.importers import (
     import_binance_funding_history,
     import_binance_um_history,
+    import_delta_india_funding_history,
     import_delta_india_history,
 )
 from app.paper_validator import evaluate_all_trials, sync_enrolled_trials
 from app.planner import run_autonomous_planner
 
-# RAM-safe lookbacks (plenty for 3-way DEV/VAL/Holdout, zero OOM risk on Render Free 512MB)
 BOOTSTRAP_TARGETS = [
     {"exchange": "BINANCE_UM",  "symbol": "BTCUSDT", "timeframe": "1d",  "start_date": "2021-01-01", "funding": False},
     {"exchange": "BINANCE_UM",  "symbol": "BTCUSDT", "timeframe": "4h",  "start_date": "2023-01-01", "funding": True},
@@ -65,12 +65,40 @@ class AutoPilotScheduler:
                         res["funding"] = import_binance_funding_history(self.db, tgt["symbol"], tgt["start_date"])
                 else:
                     res = import_delta_india_history(self.db, tgt["symbol"], tgt["timeframe"], tgt["days_back"])
+                    if tgt["timeframe"] == "4h":
+                        res["funding"] = import_delta_india_funding_history(self.db, tgt["symbol"], tgt["days_back"])
                 imported.append(res)
             except Exception as exc:
                 imported.append({"target": f"{tgt['exchange']}:{tgt['timeframe']}", "error": str(exc)})
             gc.collect()
 
         return {"bootstrapped_count": len(imported), "details": imported}
+
+    def _run_gap_recovery_sync(self) -> Dict[str, Any]:
+        """Automatically heals any series reporting gap_count > 0 via targeted recent backfill."""
+        cov = self.db.get_coverage_summary()
+        healed = []
+        recent_start = (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%d")
+
+        for row in cov:
+            gaps = int(row.get("gap_count") or 0)
+            if gaps <= 0:
+                continue
+            ex, sym, tf = row["exchange"], row["symbol"], row["timeframe"]
+            self._set_status("GAP_RECOVERY", f"Healing {gaps} gap(s) on {ex} {sym} {tf}...")
+            try:
+                if ex == "BINANCE_UM":
+                    res = import_binance_um_history(self.db, sym, tf, recent_start)
+                else:
+                    res = import_delta_india_history(self.db, sym, tf, days_back=14)
+                healed.append({"series": f"{ex}:{sym}:{tf}", "before_gaps": gaps, "after": res})
+            except Exception as exc:
+                healed.append({"series": f"{ex}:{sym}:{tf}", "error": str(exc)})
+            gc.collect()
+
+        if healed:
+            self.db.set_state("last_gap_recovery", {"utc": utc_now_iso(), "healed": healed})
+        return {"healed_count": len(healed), "details": healed}
 
     def _run_weekly_research_sync(self) -> Dict[str, Any]:
         results = []
@@ -86,7 +114,7 @@ class AutoPilotScheduler:
                 fdf = self.db.get_funding_df(ex, sym)
                 fmap = dict(zip(fdf["calc_time_utc"].astype(int), fdf["funding_rate"].astype(float))) if not fdf.empty else None
 
-                out = run_autonomous_planner(df=df, exchange=ex, symbol=sym, timeframe=tf, df_5m=df_5m, funding_map=fmap)
+                out = run_autonomous_planner(df=df, exchange=ex, symbol=sym, timeframe=tf, df_5m=df_5m, funding_map=fmap, db=self.db)
                 rep = out["report"]
                 md = out["report_markdown"]
 
@@ -97,7 +125,7 @@ class AutoPilotScheduler:
                 )
                 for cand in rep["promoted_candidates"]:
                     self.db.save_experiment(
-                        exp_id=cand["exp_id"], rule_version="v3.1.0", exchange=ex, symbol=sym,
+                        exp_id=cand["exp_id"], rule_version="v4.0.0", exchange=ex, symbol=sym,
                         timeframe=tf, setup_family=cand["setup_family"], side=cand["side"],
                         evidence_status=cand["evidence_status"], params=cand["trade_management"],
                         metrics={"dev": cand["dev"], "val": cand["val"], "holdout": cand["holdout"], "stress": cand["holdout_stress"]},
@@ -124,6 +152,7 @@ class AutoPilotScheduler:
             return {"note": "Auto-Pilot cycle already running."}
         async with self._lock:
             boot = await asyncio.to_thread(self._run_bootstrap_sync)
+            gap_rec = await asyncio.to_thread(self._run_gap_recovery_sync)
             last = await asyncio.to_thread(self.db.get_state, "last_auto_research")
             now_ts = int(time.time())
             due = force_research or (not last) or (now_ts >= int(last.get("next_due_epoch_sec", 0)))
@@ -132,8 +161,8 @@ class AutoPilotScheduler:
             if due:
                 res_out = await asyncio.to_thread(self._run_weekly_research_sync)
 
-            await asyncio.to_thread(self._set_status, "IDLE", "All timeframes synced; monitoring live candles & weekly schedule.")
-            return {"bootstrap": boot, "research": res_out}
+            await asyncio.to_thread(self._set_status, "IDLE", "All timeframes synced; gap-guard & weekly auto-research active.")
+            return {"bootstrap": boot, "gap_recovery": gap_rec, "research": res_out}
 
     async def _loop(self) -> None:
         await asyncio.sleep(8)

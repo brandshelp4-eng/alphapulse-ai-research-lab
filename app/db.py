@@ -1,8 +1,11 @@
 """
-Dual-Mode Durable Storage Layer (Phase 3B):
-  - Production (2-5+ Years): Supabase PostgreSQL when DATABASE_URL env var is set
-  - Local / Testing Fallback: SQLite (WAL mode) when DATABASE_URL is absent
-Includes paper_trials and paper_trades tables for Ongoing Live Forward Paper Validation.
+Dual-Mode Durable Storage Layer (Phase 3C.1 — Atomic Transactions & Safe Migrations):
+  - Production: Supabase PostgreSQL (DATABASE_URL) with SSL & execute_values
+  - Local / CI Fallback: SQLite (WAL mode)
+Fixes:
+  - Single atomic commit_paper_step() transaction for trade + trial cursor + experiment sync
+  - Unique rule_fingerprint constraint + immutable enrolled_at_ms on paper_trials
+  - Safe additive ALTER TABLE migrations so existing Supabase tables upgrade without data loss
 """
 
 import os
@@ -105,6 +108,7 @@ class LabDatabase:
             CREATE TABLE IF NOT EXISTS paper_trials (
                 exp_id TEXT PRIMARY KEY,
                 rule_version TEXT NOT NULL,
+                rule_fingerprint TEXT UNIQUE,
                 exchange TEXT NOT NULL,
                 symbol TEXT NOT NULL,
                 timeframe TEXT NOT NULL,
@@ -112,6 +116,7 @@ class LabDatabase:
                 side TEXT NOT NULL,
                 regime TEXT NOT NULL,
                 enrolled_at_utc TEXT NOT NULL,
+                enrolled_at_ms {int_big} NOT NULL DEFAULT 0,
                 last_evaluated_close_ms {int_big} NOT NULL DEFAULT 0,
                 current_state TEXT NOT NULL DEFAULT 'WAIT',
                 state_details_json TEXT NOT NULL,
@@ -144,6 +149,23 @@ class LabDatabase:
                 closed_at_utc TEXT
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS research_memory (
+                memory_key TEXT PRIMARY KEY,
+                exchange TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                setup_family TEXT NOT NULL,
+                side TEXT NOT NULL,
+                regime TEXT NOT NULL,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                last_status TEXT NOT NULL,
+                last_reason TEXT NOT NULL,
+                last_dev_pf {flt} NOT NULL DEFAULT 0.0,
+                last_val_pf {flt} NOT NULL DEFAULT 0.0,
+                updated_at_utc TEXT NOT NULL
+            )
+            """,
             """
             CREATE TABLE IF NOT EXISTS lab_state (
                 state_key TEXT PRIMARY KEY, state_value TEXT NOT NULL, updated_at_utc TEXT NOT NULL
@@ -155,6 +177,17 @@ class LabDatabase:
             cur = conn.cursor()
             for s in stmts:
                 cur.execute(s)
+            # Safe additive migrations for existing Supabase / SQLite databases
+            for col_sql in [
+                f"ALTER TABLE paper_trials ADD COLUMN rule_fingerprint TEXT",
+                f"ALTER TABLE paper_trials ADD COLUMN enrolled_at_ms {int_big} NOT NULL DEFAULT 0",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_trials_fp ON paper_trials (rule_fingerprint)",
+            ]:
+                try:
+                    cur.execute(col_sql)
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
             conn.commit()
         finally:
             conn.close()
@@ -416,16 +449,43 @@ class LabDatabase:
             conn.close()
 
     # ==========================================================================
-    # PHASE 3B: ONGOING LIVE FORWARD PAPER TRIALS & TRADES
+    # PHASE 3C.1: ATOMIC PAPER STEP TRANSACTION (TRADE + CURSOR + EXPERIMENT)
     # ==========================================================================
     def upsert_paper_trial(self, trial: Dict[str, Any]) -> None:
-        sql = self._q(
+        self.commit_paper_step(trial, trades_to_save=[], sync_experiment=False)
+
+    def commit_paper_step(
+        self,
+        trial: Dict[str, Any],
+        trades_to_save: List[Dict[str, Any]],
+        sync_experiment: bool = True,
+    ) -> None:
+        """
+        Atomically persists all modified paper trades, the trial cursor/state,
+        and the synced experiments record inside ONE single DB transaction.
+        If any write fails, the entire step rolls back so no bar is double-processed.
+        """
+        trade_sql = self._q(
+            """
+            INSERT INTO paper_trades (
+                trade_id, exp_id, exchange, symbol, timeframe, side, signal_close_ms,
+                entry_mode, entry_price, initial_sl, current_sl, t1_price, t2_price,
+                t1_hit, bars_held, status, realized_r, opened_at_utc, closed_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(trade_id) DO UPDATE SET
+                current_sl = EXCLUDED.current_sl, t1_hit = EXCLUDED.t1_hit,
+                bars_held = EXCLUDED.bars_held, status = EXCLUDED.status,
+                realized_r = EXCLUDED.realized_r, closed_at_utc = EXCLUDED.closed_at_utc
+            """
+        )
+        trial_sql = self._q(
             """
             INSERT INTO paper_trials (
-                exp_id, rule_version, exchange, symbol, timeframe, setup_family, side, regime,
-                enrolled_at_utc, last_evaluated_close_ms, current_state, state_details_json,
+                exp_id, rule_version, rule_fingerprint, exchange, symbol, timeframe,
+                setup_family, side, regime, enrolled_at_utc, enrolled_at_ms,
+                last_evaluated_close_ms, current_state, state_details_json,
                 paper_metrics_json, evidence_status, rule_card_json, updated_at_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(exp_id) DO UPDATE SET
                 last_evaluated_close_ms = EXCLUDED.last_evaluated_close_ms,
                 current_state = EXCLUDED.current_state,
@@ -436,20 +496,45 @@ class LabDatabase:
                 updated_at_utc = EXCLUDED.updated_at_utc
             """
         )
+        exp_sql = self._q(
+            """
+            UPDATE experiments
+            SET evidence_status = ?, rule_card_json = ?
+            WHERE exp_id = ?
+            """
+        )
         conn = self._connect()
         try:
-            conn.cursor().execute(
-                sql,
+            cur = conn.cursor()
+            for tr in trades_to_save:
+                cur.execute(
+                    trade_sql,
+                    (
+                        tr["trade_id"], tr["exp_id"], tr["exchange"], tr["symbol"], tr["timeframe"],
+                        tr["side"], int(tr["signal_close_ms"]), tr["entry_mode"], float(tr["entry_price"]),
+                        float(tr["initial_sl"]), float(tr["current_sl"]), float(tr["t1_price"]),
+                        float(tr["t2_price"]), int(tr["t1_hit"]), int(tr["bars_held"]),
+                        tr["status"], float(tr["realized_r"]), tr["opened_at_utc"], tr.get("closed_at_utc"),
+                    ),
+                )
+            cur.execute(
+                trial_sql,
                 (
-                    trial["exp_id"], trial["rule_version"], trial["exchange"], trial["symbol"],
-                    trial["timeframe"], trial["setup_family"], trial["side"], trial["regime"],
-                    trial["enrolled_at_utc"], int(trial["last_evaluated_close_ms"]),
-                    trial["current_state"], json.dumps(trial["state_details"]),
-                    json.dumps(trial["paper_metrics"]), trial["evidence_status"],
-                    json.dumps(trial["rule_card"]), utc_now_iso(),
+                    trial["exp_id"], trial["rule_version"], trial.get("rule_fingerprint"),
+                    trial["exchange"], trial["symbol"], trial["timeframe"],
+                    trial["setup_family"], trial["side"], trial["regime"],
+                    trial["enrolled_at_utc"], int(trial.get("enrolled_at_ms", 0)),
+                    int(trial["last_evaluated_close_ms"]), trial["current_state"],
+                    json.dumps(trial["state_details"]), json.dumps(trial["paper_metrics"]),
+                    trial["evidence_status"], json.dumps(trial["rule_card"]), utc_now_iso(),
                 ),
             )
+            if sync_experiment:
+                cur.execute(exp_sql, (trial["evidence_status"], json.dumps(trial["rule_card"]), trial["exp_id"]))
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -469,36 +554,6 @@ class LabDatabase:
         finally:
             conn.close()
 
-    def upsert_paper_trade(self, tr: Dict[str, Any]) -> None:
-        sql = self._q(
-            """
-            INSERT INTO paper_trades (
-                trade_id, exp_id, exchange, symbol, timeframe, side, signal_close_ms,
-                entry_mode, entry_price, initial_sl, current_sl, t1_price, t2_price,
-                t1_hit, bars_held, status, realized_r, opened_at_utc, closed_at_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(trade_id) DO UPDATE SET
-                current_sl = EXCLUDED.current_sl, t1_hit = EXCLUDED.t1_hit,
-                bars_held = EXCLUDED.bars_held, status = EXCLUDED.status,
-                realized_r = EXCLUDED.realized_r, closed_at_utc = EXCLUDED.closed_at_utc
-            """
-        )
-        conn = self._connect()
-        try:
-            conn.cursor().execute(
-                sql,
-                (
-                    tr["trade_id"], tr["exp_id"], tr["exchange"], tr["symbol"], tr["timeframe"],
-                    tr["side"], int(tr["signal_close_ms"]), tr["entry_mode"], float(tr["entry_price"]),
-                    float(tr["initial_sl"]), float(tr["current_sl"]), float(tr["t1_price"]),
-                    float(tr["t2_price"]), int(tr["t1_hit"]), int(tr["bars_held"]),
-                    tr["status"], float(tr["realized_r"]), tr["opened_at_utc"], tr.get("closed_at_utc"),
-                ),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
     def list_paper_trades(self, exp_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         conn = self._connect()
         try:
@@ -508,5 +563,45 @@ class LabDatabase:
             else:
                 cur.execute(self._q("SELECT * FROM paper_trades ORDER BY opened_at_utc DESC LIMIT ?"), (limit,))
             return [dict(r) for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def record_research_memory(
+        self, exchange: str, symbol: str, timeframe: str, setup_family: str, side: str, regime: str,
+        status: str, reason: str, dev_pf: float, val_pf: float,
+    ) -> None:
+        mkey = f"{exchange}:{symbol}:{timeframe}:{setup_family}:{side}:{regime}"
+        is_fail = 1 if status == "REJECTED" else 0
+        sql = self._q(
+            """
+            INSERT INTO research_memory (
+                memory_key, exchange, symbol, timeframe, setup_family, side, regime,
+                fail_count, last_status, last_reason, last_dev_pf, last_val_pf, updated_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(memory_key) DO UPDATE SET
+                fail_count = CASE WHEN EXCLUDED.last_status = 'REJECTED' THEN research_memory.fail_count + 1 ELSE 0 END,
+                last_status = EXCLUDED.last_status,
+                last_reason = EXCLUDED.last_reason,
+                last_dev_pf = EXCLUDED.last_dev_pf,
+                last_val_pf = EXCLUDED.last_val_pf,
+                updated_at_utc = EXCLUDED.updated_at_utc
+            """
+        )
+        conn = self._connect()
+        try:
+            conn.cursor().execute(sql, (mkey, exchange, symbol, timeframe, setup_family, side, regime, is_fail, status, reason, float(dev_pf), float(val_pf), utc_now_iso()))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_research_memory_map(self, exchange: str, symbol: str, timeframe: str) -> Dict[str, Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._q("SELECT * FROM research_memory WHERE exchange=? AND symbol=? AND timeframe=?"),
+                (exchange, symbol, timeframe),
+            )
+            return {r["memory_key"]: dict(r) for r in cur.fetchall()}
         finally:
             conn.close()

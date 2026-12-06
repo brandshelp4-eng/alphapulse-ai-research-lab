@@ -1,5 +1,7 @@
 """FastAPI Application & IST Dashboard API for AlphaPulse AI Research Lab — Phase 3B Complete."""
 
+import csv
+import io
 import os
 from datetime import datetime, timezone, timedelta
 from typing import Optional
@@ -10,9 +12,11 @@ from pydantic import BaseModel
 
 from app import PAPER_AND_RESEARCH_ONLY, __version__
 from app.db import LabDatabase
-from app.importers import (
+import time
+from app.importers import (TF_MS, 
     import_binance_funding_history,
     import_binance_um_history,
+    import_delta_india_funding_history,
     import_delta_india_history,
 )
 from app.live_collector import LiveCollectorService
@@ -90,7 +94,7 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
 
     @app.get("/api/health")
     def health_ping():
-        return {"status": "ok", "version": __version__, "db": db.backend, "autopilot": scheduler.current_job}
+        return {"status": "ok", "version": __version__, "db": db.backend, "autopilot": scheduler.current_job, "collector": collector.get_health()}
 
     @app.get("/")
     def serve_dashboard():
@@ -114,6 +118,8 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             "autopilot_enabled": auto_flag,
             "autopilot_status": db.get_state("autopilot_status", {"job": "IDLE", "detail": "Starting..."}),
             "last_auto_research": db.get_state("last_auto_research"),
+            "live_microstructure": db.get_state("live_microstructure"),
+            "last_gap_recovery": db.get_state("last_gap_recovery"),
             "coverage": coverage,
         }
 
@@ -125,7 +131,10 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
                 res["funding"] = import_binance_funding_history(db, "BTCUSDT", req.start_date)
             return res
         elif req.exchange == "DELTA_INDIA":
-            return import_delta_india_history(db, "BTCUSD", req.timeframe, req.days_back)
+            res = import_delta_india_history(db, "BTCUSD", req.timeframe, req.days_back)
+            if req.include_funding:
+                res["funding"] = import_delta_india_funding_history(db, "BTCUSD", req.days_back)
+            return res
         raise HTTPException(status_code=400, detail="Unsupported exchange. Use BINANCE_UM or DELTA_INDIA.")
 
     @app.post("/api/live/poll-now")
@@ -159,7 +168,6 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             },
             rule_card=result["rule_card"],
         )
-        sync_enrolled_trials(db)
         return result
 
     @app.post("/api/planner/run")
@@ -175,7 +183,7 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
 
         out = run_autonomous_planner(
             df=df, exchange=req.exchange, symbol=symbol, timeframe=req.timeframe,
-            df_5m=df_5m, funding_map=funding_map, max_overlap_jaccard=req.max_overlap_jaccard,
+            df_5m=df_5m, funding_map=funding_map, max_overlap_jaccard=req.max_overlap_jaccard, db=db,
         )
         rep = out["report"]
         md = out["report_markdown"]
@@ -207,11 +215,75 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             raise HTTPException(status_code=404, detail="Planner run not found")
         if fmt == "json":
             return JSONResponse(content=run["report"], headers={"Content-Disposition": f'attachment; filename="{run_id}_report.json"'})
+        if fmt == "csv":
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow([
+                "exp_id", "setup_family", "side", "regime", "evidence_status", "reason",
+                "entry_mode", "sl_mode", "sl_atr", "t1_r", "t1_partial_pct", "t2_r", "trail_mode",
+                "dev_net_r", "dev_pf", "val_net_r", "val_pf",
+                "holdout_net_r", "holdout_pf", "holdout_expectancy_r", "holdout_ci95_low", "holdout_ci95_high",
+                "holdout_t1_hit_rate", "holdout_t2_hit_rate", "holdout_t2_given_t1", "holdout_avg_mfe_r", "holdout_avg_mae_r", "holdout_max_losing_streak", "holdout_sl_before_t1", "stress_expectancy_r"
+            ])
+            for c in run["report"].get("all_frozen_candidates", []):
+                tm = c.get("trade_management", {})
+                ho = c.get("holdout", {})
+                ci = ho.get("expectancy_ci95_r", [0.0, 0.0])
+                w.writerow([
+                    c.get("exp_id"), c.get("setup_family"), c.get("side"), c.get("regime"),
+                    c.get("evidence_status"), c.get("reason"),
+                    tm.get("entry_mode"), tm.get("sl_mode"), tm.get("sl_atr"), tm.get("t1_r"),
+                    tm.get("t1_partial_pct"), tm.get("t2_r"), tm.get("trail_mode"),
+                    c.get("dev", {}).get("net_r"), c.get("dev", {}).get("profit_factor"),
+                    c.get("val", {}).get("net_r"), c.get("val", {}).get("profit_factor"),
+                    ho.get("net_r"), ho.get("profit_factor"), ho.get("net_expectancy_r"), ci[0], ci[1],
+                    ho.get("t1_hit_rate"), ho.get("t2_hit_rate"), ho.get("t2_given_t1_rate"), ho.get("avg_mfe_r"), ho.get("avg_mae_r"), ho.get("max_losing_streak"), ho.get("sl_before_t1_rate"),
+                    c.get("holdout_stress", {}).get("net_expectancy_r"),
+                ])
+            return PlainTextResponse(
+                content=buf.getvalue(),
+                media_type="text/csv",
+                headers={"Content-Disposition": f'attachment; filename="{run_id}_report.csv"'},
+            )
         return PlainTextResponse(content=run["report_markdown"], headers={"Content-Disposition": f'attachment; filename="{run_id}_report.md"'})
+
+    @app.get("/api/reports/monthly")
+    def monthly_summary_report():
+        runs = db.list_planner_runs(limit=100)
+        trials = db.list_paper_trials()
+        trades = db.list_paper_trades(limit=500)
+        return {
+            "report_type": "MONTHLY_RESEARCH_AND_PAPER_SUMMARY",
+            "generated_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+            "total_planner_runs": len(runs),
+            "total_enrolled_trials": len(trials),
+            "paper_approved_count": sum(1 for t in trials if t["evidence_status"] == "PAPER APPROVED"),
+            "forward_testing_count": sum(1 for t in trials if t["evidence_status"] == "FORWARD TESTING"),
+            "paused_degraded_count": sum(1 for t in trials if t["evidence_status"] == "PAUSED_DEGRADED"),
+            "total_paper_trades_logged": len(trades),
+            "coverage": db.get_coverage_summary(),
+            "live_microstructure": db.get_state("live_microstructure"),
+            "last_gap_recovery": db.get_state("last_gap_recovery"),
+        }
+
+    @app.get("/api/backup/export")
+    def export_full_research_backup():
+        payload = {
+            "backup_version": __version__,
+            "exported_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+            "coverage": db.get_coverage_summary(),
+            "experiments": db.list_experiments(limit=500),
+            "planner_runs": db.list_planner_runs(limit=100),
+            "paper_trials": db.list_paper_trials(),
+            "paper_trades": db.list_paper_trades(limit=1000),
+        }
+        return JSONResponse(
+            content=payload,
+            headers={"Content-Disposition": 'attachment; filename="alphapulse_lab_backup.json"'},
+        )
 
     @app.get("/api/paper/trials")
     def get_paper_trials():
-        sync_enrolled_trials(db)
         trials = db.list_paper_trials()
         for t in trials:
             t["last_evaluated_ist"] = ms_to_ist(t.get("last_evaluated_close_ms"))
@@ -226,22 +298,28 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         return evaluate_all_trials(db, check_wall_clock_staleness=check_staleness)
 
     @app.get("/api/handoff/approved-cards")
-    def live_app_handoff(include_forward_testing: bool = True):
-        """Clean JSON endpoint for your future Live Trade Capture App."""
-        sync_enrolled_trials(db)
+    def live_app_handoff(include_forward_testing: bool = False):
+        """Read-only JSON handoff for future Live Trade Capture App. Defaults to PAPER APPROVED ONLY with live freshness check."""
         trials = db.list_paper_trials()
+        cov_map = {(c["exchange"], c["symbol"], c["timeframe"]): c for c in db.get_coverage_summary()}
         allowed = {"PAPER APPROVED", "FORWARD TESTING"} if include_forward_testing else {"PAPER APPROVED"}
-        cards = [
-            {
+        now_ms = int(time.time() * 1000)
+        cards = []
+        for t in trials:
+            if t["evidence_status"] not in allowed:
+                continue
+            cov = cov_map.get((t["exchange"], t["symbol"], t["timeframe"]), {})
+            last_ms = int(cov.get("last_close_ms") or 0)
+            ims = TF_MS.get(t["timeframe"], 4 * 3600 * 1000)
+            is_fresh = last_ms > 0 and (now_ms - last_ms) <= 2 * ims
+            cards.append({
                 "exp_id": t["exp_id"],
                 "evidence_status": t["evidence_status"],
-                "live_state": t["current_state"],
-                "live_levels": t["state_details"],
+                "feed_fresh": is_fresh,
+                "live_state": t["current_state"] if is_fresh else "NO TRADE",
+                "live_levels": t["state_details"] if is_fresh else {"reason": "Stale feed at handoff request time."},
                 "rule_card": t["rule_card"],
-            }
-            for t in trials
-            if t["evidence_status"] in allowed
-        ]
+            })
         return {
             "schema": "alphapulse_live_handoff_v1",
             "paper_and_research_only": True,

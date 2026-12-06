@@ -229,3 +229,42 @@ def import_delta_india_history(
     stats = db.upsert_candles(rows, "DELTA_INDIA", symbol, timeframe, interval_ms)
     db.set_state(f"last_backfill:DELTA_INDIA:{symbol}:{timeframe}", {"days_back": days_back, "stats": stats})
     return {"exchange": "DELTA_INDIA", "symbol": symbol, "timeframe": timeframe, **stats}
+
+
+def import_delta_india_funding_history(
+    db: LabDatabase,
+    symbol: str = "BTCUSD",
+    days_back: int = 180,
+) -> Dict[str, Any]:
+    """
+    Imports Delta Exchange India historical funding rate candles via FUNDING:{symbol} (1h)
+    and extracts 8-hour settlement timestamps (00:00, 08:00, 16:00 UTC) as decimal rates.
+    """
+    now_sec = int(time.time())
+    start_sec = now_sec - days_back * 86400
+    chunk_sec = 3600 * 1500
+    session = requests.Session()
+    rec_iso = utc_now_iso()
+    rows = []
+
+    cur_start = start_sec
+    while cur_start < now_sec:
+        cur_end = min(cur_start + chunk_sec, now_sec)
+        resp = session.get(
+            "https://api.india.delta.exchange/v2/history/candles",
+            params={"resolution": "1h", "symbol": f"FUNDING:{symbol}", "start": cur_start, "end": cur_end},
+            timeout=20,
+        )
+        if resp.status_code == 200:
+            for item in resp.json().get("result", []) or []:
+                ts_sec = int(item["time"])
+                dt_utc = datetime.fromtimestamp(ts_sec, tz=timezone.utc)
+                if dt_utc.hour in (0, 8, 16) and dt_utc.minute == 0:
+                    # Delta FUNDING:BTCUSD quotes percentage (e.g. 0.01 = 0.01% -> 0.0001 decimal)
+                    rate_dec = float(item["close"]) / 100.0
+                    rows.append(("DELTA_INDIA", symbol, ts_sec * 1000, rate_dec, "BACKFILL", rec_iso))
+        cur_start = cur_end + 3600
+        time.sleep(0.15)
+
+    inserted = db.upsert_funding(rows)
+    return {"exchange": "DELTA_INDIA", "symbol": symbol, "funding_inserted": inserted}
