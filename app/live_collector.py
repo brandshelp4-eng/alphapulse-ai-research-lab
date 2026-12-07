@@ -20,6 +20,8 @@ import httpx
 
 from app.db import LabDatabase, utc_now_iso
 from app.importers import BINANCE_FAPI_HOSTS, TF_MS
+
+ALL_BINANCE_HOSTS = list(dict.fromkeys(list(BINANCE_FAPI_HOSTS) + ["https://fapi.binance.me"]))
 from app.paper_validator import evaluate_all_trials
 
 
@@ -84,7 +86,7 @@ class LiveCollectorService:
             "last_heartbeat_utc": self.last_heartbeat_utc,
             "next_poll_in_sec": round(self.next_poll_in_sec, 1),
             "consecutive_errors": self.consecutive_errors,
-            "active_binance_host": BINANCE_FAPI_HOSTS[self._binance_host_idx % len(BINANCE_FAPI_HOSTS)],
+            "active_binance_host": ALL_BINANCE_HOSTS[self._binance_host_idx % len(ALL_BINANCE_HOSTS)],
             "last_venue_error": dict(self.last_venue_error),
             "venue_cooldown_remaining_sec": {
                 v: max(0, int(ts - now)) for v, ts in self.cooldown_until.items()
@@ -94,23 +96,31 @@ class LiveCollectorService:
     async def _binance_get(self, client: httpx.AsyncClient, path: str, params: Dict[str, Any]) -> httpx.Response:
         """Attempts Binance Futures GET across primary + mirror hosts before raising."""
         last_exc: Optional[Exception] = None
-        n_hosts = len(BINANCE_FAPI_HOSTS)
+        n_hosts = len(ALL_BINANCE_HOSTS)
         for offset in range(n_hosts):
             idx = (self._binance_host_idx + offset) % n_hosts
-            host = BINANCE_FAPI_HOSTS[idx]
+            host = ALL_BINANCE_HOSTS[idx]
             try:
                 resp = await client.get(f"{host}{path}", params=params)
-                if resp.status_code in (418, 429, 451):
+                hdrs = getattr(resp, "headers", None) or {}
+                ctype = str(hdrs.get("content-type", "")).lower()
+                if resp.status_code in (301, 302, 307, 308, 403, 418, 429, 451, 502, 503, 504):
+                    loc = hdrs.get("location", "")
                     last_exc = httpx.HTTPStatusError(
-                        f"HTTP {resp.status_code} on {host}", request=resp.request, response=resp
+                        f"HTTP {resp.status_code} on {host}" + (f" -> {loc[:60]}" if loc else ""),
+                        request=getattr(resp, "request", None),
+                        response=resp,
                     )
                     continue
                 resp.raise_for_status()
+                if ctype and "html" in ctype:
+                    last_exc = RuntimeError(f"Geo/HTML redirect on {host}")
+                    continue
                 self._binance_host_idx = idx
                 return resp
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
-                if exc.response.status_code not in (418, 429, 451, 502, 503, 504):
+                if exc.response.status_code not in (301, 302, 307, 308, 403, 418, 429, 451, 502, 503, 504):
                     raise
             except Exception as exc:
                 last_exc = exc
@@ -129,7 +139,7 @@ class LiveCollectorService:
             poll_all = force_all_tfs or (not self._first_poll_done) or (not self.smart_boundary)
             tfs = due_timeframes_for_utc(force_all=poll_all)
 
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers={"User-Agent": "AlphaPulse-ResearchLab/4.4"}) as client:
                 # 1. DELTA_INDIA
                 if now >= self.cooldown_until["DELTA_INDIA"]:
                     for tf in tfs:
