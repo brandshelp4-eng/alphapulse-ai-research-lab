@@ -16,6 +16,7 @@ from app.db import LabDatabase, utc_now_iso
 from app.importers import (
     import_binance_funding_history,
     import_binance_um_history,
+    import_binance_um_recent_rest,
     import_delta_india_funding_history,
     import_delta_india_history,
 )
@@ -30,6 +31,7 @@ BOOTSTRAP_TARGETS = [
     {"exchange": "DELTA_INDIA", "symbol": "BTCUSD",  "timeframe": "4h",  "days_back": 180},
     {"exchange": "DELTA_INDIA", "symbol": "BTCUSD",  "timeframe": "1h",  "days_back": 180},
     {"exchange": "DELTA_INDIA", "symbol": "BTCUSD",  "timeframe": "15m", "days_back": 60},
+    {"exchange": "DELTA_INDIA", "symbol": "BTCUSD",  "timeframe": "1d",  "days_back": 365},
 ]
 
 WEEKLY_INTERVAL_SEC = 7 * 24 * 3600
@@ -88,7 +90,7 @@ class AutoPilotScheduler:
             self._set_status("GAP_RECOVERY", f"Healing {gaps} gap(s) on {ex} {sym} {tf}...")
             try:
                 if ex == "BINANCE_UM":
-                    res = import_binance_um_history(self.db, sym, tf, recent_start)
+                    res = import_binance_um_recent_rest(self.db, sym, tf, days_back=14)
                 else:
                     res = import_delta_india_history(self.db, sym, tf, days_back=14)
                 healed.append({"series": f"{ex}:{sym}:{tf}", "before_gaps": gaps, "after": res})
@@ -146,6 +148,15 @@ class AutoPilotScheduler:
             {"epoch_sec": now_ts, "utc": utc_now_iso(), "next_due_epoch_sec": now_ts + WEEKLY_INTERVAL_SEC, "summary": results},
         )
         return {"researched_series": len(results), "results": results}
+
+
+    async def heal_gaps_now(self) -> Dict[str, Any]:
+        if self._lock.locked():
+            return {"note": "Auto-Pilot job already running; try again shortly."}
+        async with self._lock:
+            out = await asyncio.to_thread(self._run_gap_recovery_sync)
+            self._set_status("IDLE", "All timeframes synced; gap-guard & weekly auto-research active.")
+            return out
 
     async def run_cycle_once(self, force_research: bool = False) -> Dict[str, Any]:
         if self._lock.locked():

@@ -7,6 +7,9 @@ Fixes from Independent Audit:
      Locked Holdout is evaluated ONCE purely as a final read-only audit on already-selected candidates.
 """
 
+import hashlib
+import json
+import resource
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -44,6 +47,9 @@ TM_GRAMMAR = [
     {"entry_mode": "CLOSE_CONFIRM", "retest_atr": 0.35, "entry_expiry_bars": 3, "sl_mode": "SWING", "sl_atr": 1.8, "t1_r": 1.2, "t2_r": 3.0, "t1_partial_pct": 0.7, "trail_mode": "TRAIL_SWING_AFTER_T1", "max_hold_bars": 60},
     {"entry_mode": "RETEST_LIMIT",  "retest_atr": 0.25, "entry_expiry_bars": 3, "sl_mode": "ATR", "sl_atr": 1.5, "t1_r": 1.5, "t2_r": 3.5, "t1_partial_pct": 0.5, "trail_mode": "MOVE_TO_BE_AT_T1", "max_hold_bars": 60},
     {"entry_mode": "RETEST_LIMIT",  "retest_atr": 0.40, "entry_expiry_bars": 4, "sl_mode": "ATR", "sl_atr": 1.8, "t1_r": 1.5, "t2_r": 4.0, "t1_partial_pct": 0.3, "trail_mode": "TRAIL_1ATR_AFTER_T1", "max_hold_bars": 72},
+    {"entry_mode": "CLOSE_CONFIRM", "retest_atr": 0.0,  "entry_expiry_bars": 3, "sl_mode": "ATR",   "sl_atr": 1.5, "t1_r": 1.5, "t2_r": 3.0, "t1_partial_pct": 0.50, "trail_mode": "SAFE_LOCK_70",          "max_hold_bars": 48},
+    {"entry_mode": "POST_CLOSE_PULLBACK", "retest_atr": 0.0, "pullback_tol_usd": 25.0, "entry_expiry_bars": 3, "sl_mode": "ATR", "sl_atr": 1.5, "t1_r": 1.5, "t2_r": 3.0, "t1_partial_pct": 0.50, "trail_mode": "MOVE_TO_COST_BE_AT_T1", "max_hold_bars": 48},
+    {"entry_mode": "CLOSE_CONFIRM", "retest_atr": 0.0,  "entry_expiry_bars": 3, "sl_mode": "ATR",   "sl_atr": 1.5, "t1_r": 1.5, "t2_r": 3.0, "t3_r": 4.5, "t1_partial_pct": 0.40, "t2_partial_pct": 0.40, "trail_mode": "MOVE_TO_COST_BE_AT_T1", "max_hold_bars": 60},
 ]
 
 
@@ -65,23 +71,36 @@ def resolve_immutable_splits(
     if manifest and "dev_end_ms" in manifest and "val_end_ms" in manifest:
         dev_end_ms = int(manifest["dev_end_ms"])
         val_end_ms = int(manifest["val_end_ms"])
+        if "holdout_end_ms" in manifest:
+            holdout_end_ms = int(manifest["holdout_end_ms"])
+        else:
+            holdout_end_ms = int(close_arr[n - 1])
+            if db is not None:
+                manifest["holdout_end_ms"] = holdout_end_ms
+                db.set_state(state_key, manifest)
     else:
         usable = n - warmup
         dev_end_idx = warmup + int(usable * 0.50)
         val_end_idx = warmup + int(usable * 0.75)
         dev_end_ms = int(close_arr[dev_end_idx - 1])
         val_end_ms = int(close_arr[val_end_idx - 1])
+        holdout_end_ms = int(close_arr[n - 1])
         if db is not None:
-            db.set_state(state_key, {"dev_end_ms": dev_end_ms, "val_end_ms": val_end_ms, "locked_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+            db.set_state(state_key, {
+                "dev_end_ms": dev_end_ms, "val_end_ms": val_end_ms, "holdout_end_ms": holdout_end_ms,
+                "locked_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            })
 
     dev_end = int((close_arr <= dev_end_ms).sum())
     val_end = int((close_arr <= val_end_ms).sum())
+    holdout_end = int((close_arr <= holdout_end_ms).sum())
     dev_end = max(warmup + 60, min(dev_end, n - 120))
     val_end = max(dev_end + 60, min(val_end, n - 60))
+    holdout_end = max(val_end + 60, min(holdout_end, n))
 
     return {
-        "warmup": warmup, "dev_start": warmup, "dev_end": dev_end, "val_end": val_end, "holdout_end": n,
-        "dev_end_ms": dev_end_ms, "val_end_ms": val_end_ms,
+        "warmup": warmup, "dev_start": warmup, "dev_end": dev_end, "val_end": val_end, "holdout_end": holdout_end,
+        "dev_end_ms": dev_end_ms, "val_end_ms": val_end_ms, "holdout_end_ms": holdout_end_ms,
     }
 
 
@@ -105,6 +124,7 @@ def _check_neighbor_stability(
             sl_mode=nb["sl_mode"], sl_atr=nb["sl_atr"], t1_r=nb["t1_r"], t2_r=nb["t2_r"],
             t1_partial_pct=nb["t1_partial_pct"], trail_mode=nb["trail_mode"],
             max_hold_bars=nb["max_hold_bars"], df_5m=df_5m, funding_map=funding_map,
+            pullback_tol_usd=nb.get("pullback_tol_usd", 0.0), t3_r=nb.get("t3_r"), t2_partial_pct=nb.get("t2_partial_pct", 1.0),
             stress_test=False, start_idx=dev_start, end_idx=dev_end, purge_boundary_trades=True,
         )
         exps.append(m["net_expectancy_r"])
@@ -176,7 +196,7 @@ def run_autonomous_planner(
                 entry_mode=tm["entry_mode"], retest_atr=tm["retest_atr"], entry_expiry_bars=tm["entry_expiry_bars"],
                 sl_mode=tm["sl_mode"], sl_atr=tm["sl_atr"], t1_r=tm["t1_r"], t2_r=tm["t2_r"],
                 t1_partial_pct=tm["t1_partial_pct"], trail_mode=tm["trail_mode"],
-                max_hold_bars=tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map,
+                max_hold_bars=tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map, pullback_tol_usd=tm.get("pullback_tol_usd", 0.0), t3_r=tm.get("t3_r"), t2_partial_pct=tm.get("t2_partial_pct", 1.0),
                 stress_test=False, start_idx=dev_start, end_idx=dev_end, purge_boundary_trades=True,
             )
             total_hypotheses_tested += 1
@@ -194,7 +214,7 @@ def run_autonomous_planner(
             entry_mode=best_tm["entry_mode"], retest_atr=best_tm["retest_atr"], entry_expiry_bars=best_tm["entry_expiry_bars"],
             sl_mode=best_tm["sl_mode"], sl_atr=best_tm["sl_atr"], t1_r=best_tm["t1_r"], t2_r=best_tm["t2_r"],
             t1_partial_pct=best_tm["t1_partial_pct"], trail_mode=best_tm["trail_mode"],
-            max_hold_bars=best_tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map,
+            max_hold_bars=best_tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map, pullback_tol_usd=best_tm.get("pullback_tol_usd", 0.0), t3_r=best_tm.get("t3_r"), t2_partial_pct=best_tm.get("t2_partial_pct", 1.0),
             stress_test=False, start_idx=dev_end, end_idx=val_end, return_active_bars=True, purge_boundary_trades=True,
         )
         val_bars = m_val.pop("_active_bars", set())
@@ -209,6 +229,7 @@ def run_autonomous_planner(
     kept_for_holdout = []
     overlap_excluded = []
     frozen_candidates = []
+    holdout_cache_hits = 0
 
     for cand in val_candidates:
         is_dup = False
@@ -224,24 +245,33 @@ def run_autonomous_planner(
             if not is_dup:
                 kept_for_holdout.append(cand)
 
-        # STAGE 4: Read-only Locked Holdout & Stress Audit (never used to rank or tune!)
+        # STAGE 4: Read-only Locked Holdout & Stress Audit (At-Most-Once Cached by Manifest + Rule!)
         tm = cand["trade_management"]
-        m_hold = replay_entries(
-            ind_df, cand["eligible"], exchange, cand["side"],
-            entry_mode=tm["entry_mode"], retest_atr=tm["retest_atr"], entry_expiry_bars=tm["entry_expiry_bars"],
-            sl_mode=tm["sl_mode"], sl_atr=tm["sl_atr"], t1_r=tm["t1_r"], t2_r=tm["t2_r"],
-            t1_partial_pct=tm["t1_partial_pct"], trail_mode=tm["trail_mode"],
-            max_hold_bars=tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map,
-            stress_test=False, start_idx=val_end, end_idx=holdout_end,
-        )
-        m_stress = replay_entries(
-            ind_df, cand["eligible"], exchange, cand["side"],
-            entry_mode=tm["entry_mode"], retest_atr=tm["retest_atr"], entry_expiry_bars=tm["entry_expiry_bars"],
-            sl_mode=tm["sl_mode"], sl_atr=tm["sl_atr"], t1_r=tm["t1_r"], t2_r=tm["t2_r"],
-            t1_partial_pct=tm["t1_partial_pct"], trail_mode=tm["trail_mode"],
-            max_hold_bars=tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map,
-            stress_test=True, start_idx=val_end, end_idx=holdout_end,
-        )
+        fp_src = json.dumps({"f": cand["setup_family"], "s": cand["side"], "r": cand["regime"], "tm": tm}, sort_keys=True)
+        hkey = f"holdout_cache:{exchange}:{symbol}:{timeframe}:{splits['holdout_end_ms']}:{hashlib.sha256(fp_src.encode()).hexdigest()[:16]}"
+        cached_h = db.get_state(hkey) if db is not None else None
+        if cached_h and "holdout" in cached_h and "stress" in cached_h:
+            m_hold, m_stress = cached_h["holdout"], cached_h["stress"]
+            holdout_cache_hits += 1
+        else:
+            m_hold = replay_entries(
+                ind_df, cand["eligible"], exchange, cand["side"],
+                entry_mode=tm["entry_mode"], retest_atr=tm["retest_atr"], entry_expiry_bars=tm["entry_expiry_bars"],
+                sl_mode=tm["sl_mode"], sl_atr=tm["sl_atr"], t1_r=tm["t1_r"], t2_r=tm["t2_r"],
+                t1_partial_pct=tm["t1_partial_pct"], trail_mode=tm["trail_mode"],
+                max_hold_bars=tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map, pullback_tol_usd=tm.get("pullback_tol_usd", 0.0), t3_r=tm.get("t3_r"), t2_partial_pct=tm.get("t2_partial_pct", 1.0),
+                stress_test=False, start_idx=val_end, end_idx=holdout_end,
+            )
+            m_stress = replay_entries(
+                ind_df, cand["eligible"], exchange, cand["side"],
+                entry_mode=tm["entry_mode"], retest_atr=tm["retest_atr"], entry_expiry_bars=tm["entry_expiry_bars"],
+                sl_mode=tm["sl_mode"], sl_atr=tm["sl_atr"], t1_r=tm["t1_r"], t2_r=tm["t2_r"],
+                t1_partial_pct=tm["t1_partial_pct"], trail_mode=tm["trail_mode"],
+                max_hold_bars=tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map, pullback_tol_usd=tm.get("pullback_tol_usd", 0.0), t3_r=tm.get("t3_r"), t2_partial_pct=tm.get("t2_partial_pct", 1.0),
+                stress_test=True, start_idx=val_end, end_idx=holdout_end,
+            )
+            if db is not None:
+                db.set_state(hkey, {"holdout": m_hold, "stress": m_stress})
 
         if is_dup:
             status, reason = "REJECTED", cand["overlap_reason"]
@@ -256,7 +286,7 @@ def run_autonomous_planner(
         else:
             status, reason = "FORWARD TESTING", "Passed DEV, Stability, Frozen VAL, Locked Holdout & Stress Test."
 
-        split_ev = {"dev": cand["dev"], "val": cand["val"], "holdout": m_hold, "stability": cand["stability"], "split_manifest_ms": {"dev_end_ms": splits["dev_end_ms"], "val_end_ms": splits["val_end_ms"]}}
+        split_ev = {"dev": cand["dev"], "val": cand["val"], "holdout": m_hold, "stability": cand["stability"], "split_manifest_ms": {"dev_end_ms": splits["dev_end_ms"], "val_end_ms": splits["val_end_ms"], "holdout_end_ms": splits["holdout_end_ms"]}}
         rule_card = build_versioned_rule_card(
             cand["exp_id"], "v4.1.0", exchange, symbol, timeframe, cand["setup_family"], cand["side"],
             {**tm, "metrics": m_hold}, m_stress, status, reason, regime=cand["regime"], split_evidence=split_ev,
@@ -286,6 +316,8 @@ def run_autonomous_planner(
         "round1_survivors_count": len(round1_survivors),
         "round1_excluded_count": len(round1_exclusions),
         "memory_skipped_count": len(memory_skipped),
+        "holdout_cache_hits": holdout_cache_hits,
+        "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 2),
         "promoted_for_forward_paper": len(promoted),
         "overlap_excluded_count": len(overlap_excluded),
         "promoted_candidates": promoted,
@@ -310,4 +342,10 @@ def run_autonomous_planner(
                 f"Holdout: **{p['holdout']['net_r']}R** (PF `{p['holdout']['profit_factor']}`, CI95 `{p['holdout']['expectancy_ci95_r']}`)"
             )
 
+    if db is not None:
+        db.set_state(f"planner_checkpoint:{exchange}:{symbol}:{timeframe}", {
+            "run_id": run_id, "holdout_end_ms": splits["holdout_end_ms"],
+            "completed_hypotheses": total_hypotheses_tested, "peak_rss_mb": report["peak_rss_mb"],
+            "updated_utc": now_str,
+        })
     return {"report": report, "report_markdown": "\n".join(md_lines)}

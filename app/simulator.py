@@ -181,6 +181,9 @@ def replay_entries(
     end_idx: Optional[int] = None,
     return_active_bars: bool = False,
     purge_boundary_trades: bool = False,
+    pullback_tol_usd: float = 0.0,
+    t3_r: Optional[float] = None,
+    t2_partial_pct: float = 1.0,
 ) -> Dict[str, Any]:
     is_maker_entry = entry_mode == "RETEST_LIMIT"
     total_cost_pct = compute_roundtrip_cost_pct(exchange, is_maker_entry, stress_test=stress_test)
@@ -203,7 +206,7 @@ def replay_entries(
     mae_list: List[float] = []
     purged_boundary_trades = 0
     active_bars: Set[int] = set()
-    missed_fills = ambiguity_count = t1_hits = t2_hits = sl_before_t1 = sl_after_t1 = max_hold_exits = funding_events_applied = 0
+    missed_fills = ambiguity_count = t1_hits = t2_hits = t3_hits = sl_before_t1 = sl_after_t1 = max_hold_exits = funding_events_applied = 0
 
     next_free_bar = start_idx
     for sig_idx in scoped_signals:
@@ -213,6 +216,31 @@ def replay_entries(
         if entry_mode == "CLOSE_CONFIRM":
             fill_idx = sig_idx
             entry_px = float(c[sig_idx])
+        elif entry_mode == "POST_CLOSE_PULLBACK":
+            # Intended Entry E frozen at signal close; mirrored tolerance band [E, E+d] (LONG) or [E-d, E] (SHORT)
+            intended_e = float(c[sig_idx])
+            inv_risk = sl_atr * float(atr[sig_idx])
+            inv_sl = intended_e - side * inv_risk
+            band_hi = intended_e + pullback_tol_usd if side == 1 else intended_e
+            band_lo = intended_e if side == 1 else intended_e - pullback_tol_usd
+            fill_idx = None
+            for k in range(sig_idx + 1, min(sig_idx + 1 + entry_expiry_bars, n)):
+                # Cancel if invalidated before fill
+                invalidated = (l[k] <= inv_sl) if side == 1 else (h[k] >= inv_sl)
+                if invalidated:
+                    break
+                in_band = (l[k] <= band_hi and h[k] >= band_lo)
+                if in_band:
+                    fill_idx = k
+                    bar_ok = float(o[k])
+                    if band_lo <= bar_ok <= band_hi:
+                        entry_px = bar_ok
+                    else:
+                        entry_px = band_hi if side == 1 else band_lo
+                    break
+            if fill_idx is None:
+                missed_fills += 1
+                continue
         else:
             limit_px = float(c[sig_idx] - side * retest_atr * atr[sig_idx])
             fill_idx = None
@@ -239,10 +267,16 @@ def replay_entries(
 
         t1_px = entry_px + side * (t1_r * risk)
         t2_px = entry_px + side * (t2_r * risk)
+        t3_px = (entry_px + side * (t3_r * risk)) if t3_r is not None else None
         one_r_px = entry_px + side * risk
 
+        safe_lock_pct = int(trail_mode.split("_")[-1]) if trail_mode.startswith("SAFE_LOCK_") and trail_mode.split("_")[-1].isdigit() else None
+        safe_lock_trigger_px = (entry_px + side * abs(t1_px - entry_px) * (safe_lock_pct / 100.0)) if safe_lock_pct is not None else None
+
         t1_done = False
+        t2_done = False
         be_1r_done = False
+        safe_lock_done = False
         realized_r = 0.0
         rem_w = 1.0
         funding_r = 0.0
@@ -264,7 +298,7 @@ def replay_entries(
             cur_mfe = max(cur_mfe, fav_r)
             cur_mae = min(cur_mae, adv_r)
             hit_sl = (l[j] <= sl_px) if side == 1 else (h[j] >= sl_px)
-            active_target = t2_px if t1_done else t1_px
+            active_target = (t3_px if (t2_done and t3_px is not None) else (t2_px if t1_done else t1_px))
             hit_tg = (h[j] >= active_target) if side == 1 else (l[j] <= active_target)
 
             # Gap-through stop check FIRST: if bar opens past SL, immediate fill at bar_o
@@ -305,6 +339,14 @@ def replay_entries(
                     be_1r_done = True
                     sl_px = max(sl_px, entry_px) if side == 1 else min(sl_px, entry_px)
 
+            if safe_lock_trigger_px is not None and not safe_lock_done and not t1_done:
+                hit_slock = (h[j] >= safe_lock_trigger_px) if side == 1 else (l[j] <= safe_lock_trigger_px)
+                if hit_slock:
+                    safe_lock_done = True
+                    lock_dist = min(max(entry_px * total_cost_pct, 0.10 * risk), 0.50 * abs(t1_px - entry_px))
+                    lock_px = entry_px + side * lock_dist
+                    sl_px = max(sl_px, lock_px) if side == 1 else min(sl_px, lock_px)
+
             if hit_tg and not t1_done:
                 t1_done = True
                 t1_hits += 1
@@ -331,10 +373,35 @@ def replay_entries(
                     mae_list.append(cur_mae)
                     next_free_bar = j + 1
                     break
-            elif hit_tg and t1_done:
+            elif hit_tg and t1_done and not t2_done:
                 t2_hits += 1
+                if t3_px is not None and t2_partial_pct < 1.0:
+                    t2_done = True
+                    leg2_w = min(rem_w, t2_partial_pct)
+                    realized_r += leg2_w * t2_r
+                    rem_w = max(0.0, rem_w - leg2_w)
+                    sl_px = max(sl_px, t1_px) if side == 1 else min(sl_px, t1_px)
+                    hit_t3_same = (h[j] >= t3_px) if side == 1 else (l[j] <= t3_px)
+                    if hit_t3_same or rem_w <= 1e-9:
+                        if hit_t3_same:
+                            t3_hits += 1
+                        cost_r = (total_cost_pct * entry_px) / risk
+                        trades_r.append(realized_r + rem_w * float(t3_r) - cost_r - funding_r)
+                        mfe_list.append(cur_mfe)
+                        mae_list.append(cur_mae)
+                        next_free_bar = j + 1
+                        break
+                else:
+                    cost_r = (total_cost_pct * entry_px) / risk
+                    trades_r.append(realized_r + rem_w * t2_r - cost_r - funding_r)
+                    mfe_list.append(cur_mfe)
+                    mae_list.append(cur_mae)
+                    next_free_bar = j + 1
+                    break
+            elif hit_tg and t2_done and t3_px is not None:
+                t3_hits += 1
                 cost_r = (total_cost_pct * entry_px) / risk
-                trades_r.append(realized_r + rem_w * t2_r - cost_r - funding_r)
+                trades_r.append(realized_r + rem_w * float(t3_r) - cost_r - funding_r)
                 mfe_list.append(cur_mfe)
                 mae_list.append(cur_mae)
                 next_free_bar = j + 1
@@ -351,6 +418,8 @@ def replay_entries(
                 if purge_boundary_trades and exit_bar == n - 1 and (fill_idx + max_hold_bars) >= n:
                     if t1_done:
                         t1_hits -= 1
+                    if t2_done:
+                        t2_hits -= 1
                     purged_boundary_trades += 1
                 else:
                     rem_r = side * (float(c[j]) - entry_px) / risk
@@ -367,7 +436,7 @@ def replay_entries(
             "eligible_signals": len(scoped_signals), "filled_trades": 0, "missed_fills": missed_fills,
             "net_r": 0.0, "net_expectancy_r": 0.0, "expectancy_ci95_r": [0.0, 0.0],
             "profit_factor": 0.0, "max_dd_r": 0.0, "win_rate_pct": 0.0,
-            "t1_hit_rate": "0/0 (0.0%)", "t2_hit_rate": "0/0 (0.0%)", "t2_given_t1_rate": "0/0 (0.0%)",
+            "t1_hit_rate": "0/0 (0.0%)", "t2_hit_rate": "0/0 (0.0%)", "t2_given_t1_rate": "0/0 (0.0%)", "t3_hit_rate": "0/0 (0.0%)", "t3_given_t2_rate": "0/0 (0.0%)", "net_r_per_signal": 0.0,
             "avg_mfe_r": 0.0, "avg_mae_r": 0.0, "max_losing_streak": 0, "purged_boundary_trades": purged_boundary_trades,
             "sl_before_t1_rate": "0/0 (0.0%)", "sl_after_t1_rate": "0/0 (0.0%)",
             "max_hold_exits": 0, "ambiguity_count": ambiguity_count,
@@ -407,6 +476,9 @@ def replay_entries(
         "t1_hit_rate": f"{t1_hits}/{filled} ({round(t1_hits / filled * 100, 1)}%)",
         "t2_hit_rate": f"{t2_hits}/{filled} ({round(t2_hits / filled * 100, 1)}%)",
         "t2_given_t1_rate": t2_given_t1,
+        "t3_hit_rate": f"{t3_hits}/{filled} ({round(t3_hits / filled * 100, 1)}%)",
+        "t3_given_t2_rate": f"{t3_hits}/{t2_hits} ({round(t3_hits / t2_hits * 100, 1) if t2_hits else 0.0}%)",
+        "net_r_per_signal": round(float(arr.sum()) / max(len(scoped_signals), 1), 4),
         "avg_mfe_r": round(float(np.mean(mfe_list)), 3) if mfe_list else 0.0,
         "avg_mae_r": round(float(np.mean(mae_list)), 3) if mae_list else 0.0,
         "max_losing_streak": int(max_lose_streak),
@@ -436,13 +508,15 @@ def build_versioned_rule_card(
         "setup": {
             "family": setup_family, "entry_mode": best_variant["entry_mode"],
             "retest_atr": best_variant.get("retest_atr", 0.35),
+            "pullback_tol_usd": best_variant.get("pullback_tol_usd", 0.0),
             "entry_expiry_bars": best_variant["entry_expiry_bars"],
             "invalidation": f"Close beyond initial SL ({best_variant['sl_mode']} {best_variant['sl_atr']}xATR)",
         },
         "trade_management": {
             "initial_sl_mode": best_variant["sl_mode"], "initial_sl_atr": best_variant["sl_atr"],
             "t1_r": best_variant["t1_r"], "t1_partial_pct": best_variant["t1_partial_pct"],
-            "t2_r": best_variant["t2_r"], "post_t1_sl_rule": best_variant["trail_mode"],
+            "t2_r": best_variant["t2_r"], "t2_partial_pct": best_variant.get("t2_partial_pct", 1.0),
+            "t3_r": best_variant.get("t3_r"), "post_t1_sl_rule": best_variant["trail_mode"],
             "max_hold_bars": best_variant["max_hold_bars"],
         },
         "live_app_contract": {

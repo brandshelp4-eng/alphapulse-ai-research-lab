@@ -605,3 +605,19 @@ class LabDatabase:
             return {r["memory_key"]: dict(r) for r in cur.fetchall()}
         finally:
             conn.close()
+
+    def get_research_memory_summary(self, limit: int = 20) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._q(
+                    "SELECT memory_key, exchange, symbol, timeframe, setup_family, side, regime, "
+                    "fail_count, last_status, last_reason, last_dev_pf, last_val_pf, updated_at_utc "
+                    "FROM research_memory ORDER BY fail_count DESC, updated_at_utc DESC LIMIT ?"
+                ),
+                (limit,),
+            )
+            return [dict(r) for r in cur.fetchall()]
+        finally:
+            conn.close()

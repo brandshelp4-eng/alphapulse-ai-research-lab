@@ -208,9 +208,28 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
                 active["bars_held"] = int(active["bars_held"]) + 1
 
                 if active["status"] == "PENDING_LIMIT":
-                    touched = (bar_l <= active["entry_price"]) if side == 1 else (bar_h >= active["entry_price"])
+                    if setup["entry_mode"] == "POST_CLOSE_PULLBACK":
+                        tol = float(setup.get("pullback_tol_usd", 0.0))
+                        intended_e = float(active["entry_price"])
+                        inv_hit = (bar_l <= float(active["initial_sl"])) if side == 1 else (bar_h >= float(active["initial_sl"]))
+                        band_hi = intended_e + tol if side == 1 else intended_e
+                        band_lo = intended_e if side == 1 else intended_e - tol
+                        touched = (not inv_hit) and (bar_l <= band_hi and bar_h >= band_lo)
+                        if inv_hit:
+                            active["status"] = "EXPIRED"
+                            active["closed_at_utc"] = utc_now_iso()
+                            modified_trades[active["trade_id"]] = dict(active)
+                            active = None
+                            trial["current_state"] = "EXPIRED"
+                            trial["state_details"] = {"message": "Pullback setup invalidated before fill."}
+                            continue
+                        fill_px = (bar_o if (band_lo <= bar_o <= band_hi) else (band_hi if side == 1 else band_lo)) if touched else intended_e
+                    else:
+                        touched = (bar_l <= active["entry_price"]) if side == 1 else (bar_h >= active["entry_price"])
+                        fill_px = (min(bar_o, active["entry_price"]) if side == 1 else max(bar_o, active["entry_price"])) if touched else active["entry_price"]
+
                     if touched:
-                        active["entry_price"] = round(min(bar_o, active["entry_price"]) if side == 1 else max(bar_o, active["entry_price"]), 2)
+                        active["entry_price"] = round(fill_px, 2)
                         active["status"] = "OPEN"
                         active["bars_held"] = 0
                         modified_trades[active["trade_id"]] = dict(active)
@@ -226,7 +245,7 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
                         modified_trades[active["trade_id"]] = dict(active)
                         active = None
                         trial["current_state"] = "EXPIRED"
-                        trial["state_details"] = {"message": "Retest limit expired unfilled."}
+                        trial["state_details"] = {"message": "Pending entry expired unfilled."}
                     continue
 
                 # Deduct verified 8h funding on matching settlement bar
@@ -253,12 +272,21 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
                     trial["state_details"] = {"message": "Last paper trade closed on SL; monitoring next setup."}
                     continue
 
-                # Parity Fix #1: MOVE_TO_BE_AT_1R before T1
-                if tm["post_t1_sl_rule"] == "MOVE_TO_BE_AT_1R" and not active["t1_hit"]:
+                # Parity Fix #1: MOVE_TO_BE_AT_1R & SAFE_LOCK_50/60/70/80 before T1
+                rule_name = str(tm.get("post_t1_sl_rule", ""))
+                if rule_name == "MOVE_TO_BE_AT_1R" and not active["t1_hit"]:
                     one_r_px = active["entry_price"] + side * risk
                     hit_1r = (bar_h >= one_r_px) if side == 1 else (bar_l <= one_r_px)
                     if hit_1r:
                         active["current_sl"] = max(active["current_sl"], active["entry_price"]) if side == 1 else min(active["current_sl"], active["entry_price"])
+                elif rule_name.startswith("SAFE_LOCK_") and rule_name.split("_")[-1].isdigit() and not active["t1_hit"]:
+                    sl_pct = int(rule_name.split("_")[-1])
+                    trig_px = active["entry_price"] + side * abs(active["t1_price"] - active["entry_price"]) * (sl_pct / 100.0)
+                    hit_slock = (bar_h >= trig_px) if side == 1 else (bar_l <= trig_px)
+                    if hit_slock:
+                        lock_dist = min(max(active["entry_price"] * cost_rt, 0.10 * risk), 0.50 * abs(active["t1_price"] - active["entry_price"]))
+                        lock_px = round(active["entry_price"] + side * lock_dist, 4)
+                        active["current_sl"] = max(active["current_sl"], lock_px) if side == 1 else min(active["current_sl"], lock_px)
 
                 # Check T1
                 if not active["t1_hit"]:
@@ -330,6 +358,9 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
 
                 if setup["entry_mode"] == "RETEST_LIMIT":
                     entry_px = bar_c - side * float(setup.get("retest_atr", 0.35)) * bar_atr
+                    tr_status, state_label = "PENDING_LIMIT", "ENTRY READY"
+                elif setup["entry_mode"] == "POST_CLOSE_PULLBACK":
+                    entry_px = bar_c
                     tr_status, state_label = "PENDING_LIMIT", "ENTRY READY"
                 else:
                     entry_px = bar_c

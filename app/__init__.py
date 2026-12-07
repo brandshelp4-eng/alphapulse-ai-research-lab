@@ -1,3 +1,4 @@
-"""AlphaPulse AI Research Lab — v4.2.0-research-pro (18/18 Audit Checks Verified)."""
-__version__ = "4.2.0-research-pro"
+"""AlphaPulse AI Research Lab — v4.4.0 Quant Pro (Paper & Research Only)."""
+
+__version__ = "4.4.0-quant-pro"
 PAPER_AND_RESEARCH_ONLY = True

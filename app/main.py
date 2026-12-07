@@ -3,6 +3,7 @@
 import csv
 import io
 import os
+import resource
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
@@ -94,7 +95,7 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
 
     @app.get("/api/health")
     def health_ping():
-        return {"status": "ok", "version": __version__, "db": db.backend, "autopilot": scheduler.current_job, "collector": collector.get_health()}
+        return {"status": "ok", "version": __version__, "db": db.backend, "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 2), "autopilot": scheduler.current_job, "collector": collector.get_health()}
 
     @app.get("/")
     def serve_dashboard():
@@ -119,6 +120,8 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             "autopilot_status": db.get_state("autopilot_status", {"job": "IDLE", "detail": "Starting..."}),
             "last_auto_research": db.get_state("last_auto_research"),
             "live_microstructure": db.get_state("live_microstructure"),
+            "collector_health": collector.get_health(),
+            "research_memory": db.get_research_memory_summary(limit=20),
             "last_gap_recovery": db.get_state("last_gap_recovery"),
             "coverage": coverage,
         }
@@ -139,7 +142,11 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
 
     @app.post("/api/live/poll-now")
     async def trigger_live_poll():
-        return {"results": await collector.poll_once()}
+        return {"results": await collector.poll_once(force_all_tfs=True)}
+
+    @app.post("/api/autopilot/heal-gaps")
+    async def trigger_heal_gaps():
+        return await scheduler.heal_gaps_now()
 
     @app.post("/api/simulate/controlled-replay")
     def trigger_controlled_replay(req: SimulateRequest):

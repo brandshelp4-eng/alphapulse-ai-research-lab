@@ -268,3 +268,73 @@ def import_delta_india_funding_history(
 
     inserted = db.upsert_funding(rows)
     return {"exchange": "DELTA_INDIA", "symbol": symbol, "funding_inserted": inserted}
+
+
+BINANCE_FAPI_HOSTS = [
+    "https://fapi.binance.com",
+    "https://fapi1.binance.com",
+    "https://fapi2.binance.com",
+    "https://fapi3.binance.com",
+    "https://fapi4.binance.com",
+]
+
+
+def import_binance_um_recent_rest(
+    db: LabDatabase,
+    symbol: str = "BTCUSDT",
+    timeframe: str = "4h",
+    days_back: int = 14,
+) -> Dict[str, Any]:
+    """
+    Heals recent & current-month Binance USD-M gaps via public REST /fapi/v1/klines
+    with automatic multi-mirror failover (covers current month unavailable in monthly Vision ZIPs).
+    """
+    if timeframe not in TF_MS:
+        raise ValueError(f"Unsupported timeframe: {timeframe}")
+
+    interval_ms = TF_MS[timeframe]
+    now_ms = int(time.time() * 1000)
+    cur_start = now_ms - days_back * 86400 * 1000
+    session = requests.Session()
+    rec_iso = utc_now_iso()
+    rows = []
+    last_err = None
+
+    while cur_start < now_ms:
+        data = None
+        for host in BINANCE_FAPI_HOSTS:
+            try:
+                resp = session.get(
+                    f"{host}/fapi/v1/klines",
+                    params={"symbol": symbol, "interval": timeframe, "startTime": cur_start, "limit": 1000},
+                    timeout=15,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    break
+                last_err = f"HTTP {resp.status_code} ({host})"
+            except Exception as exc:
+                last_err = str(exc)
+
+        if not data:
+            break
+
+        max_open = cur_start
+        for k in data:
+            open_ms = int(k[0])
+            close_ms = open_ms + interval_ms
+            if open_ms > max_open:
+                max_open = open_ms
+            if close_ms <= now_ms:
+                rows.append((
+                    "BINANCE_UM", symbol, timeframe, open_ms, close_ms,
+                    float(k[1]), float(k[2]), float(k[3]), float(k[4]),
+                    float(k[5]), float(k[9]), "BACKFILL", rec_iso, None,
+                ))
+        if len(data) < 1000:
+            break
+        cur_start = max_open + interval_ms
+        time.sleep(0.2)
+
+    stats = db.upsert_candles(rows, "BINANCE_UM", symbol, timeframe, interval_ms)
+    return {"exchange": "BINANCE_UM", "symbol": symbol, "timeframe": timeframe, "last_error": last_err if not rows else None, **stats}
