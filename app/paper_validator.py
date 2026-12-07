@@ -164,6 +164,13 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
             db.commit_paper_step(trial, trades_to_save=[], sync_experiment=False)
             continue
 
+        # Auto-recover from prior NO TRADE once feed is fresh & healthy again
+        recovered_from_no_trade = False
+        if trial["current_state"] == "NO TRADE":
+            trial["current_state"] = "WAIT"
+            trial["state_details"] = {"message": "Feed healthy; monitoring next live closed candle."}
+            recovered_from_no_trade = True
+
         # STRICT LIVE-ONLY FORWARD FIREWALL: Ignore BACKFILL rows and any bar <= enrolled_at_ms
         min_cursor_ms = max(int(trial["last_evaluated_close_ms"]), int(trial.get("enrolled_at_ms", 0)))
         new_indices = [
@@ -172,6 +179,9 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
             and int(df["close_time_utc"].iloc[idx]) > min_cursor_ms
         ]
         if not new_indices:
+            if recovered_from_no_trade:
+                db.commit_paper_step(trial, trades_to_save=[], sync_experiment=False)
+                updated_count += 1
             continue
 
         ind_df = compute_indicators(df)
