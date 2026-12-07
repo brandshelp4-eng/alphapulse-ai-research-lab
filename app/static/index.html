@@ -3,60 +3,105 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AlphaPulse AI Research Lab — Auto-Pilot</title>
+  <title>AlphaPulse AI Research Lab — v4.3 Modern Auto-Pilot</title>
   <style>
-    :root { --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; --purple:#a855f7; --green:#10b981; --red:#ef4444; --amber:#f59e0b; }
+    :root {
+      --bg:#070d19; --card:#0f172a; --card2:#131f35; --border:#1e293b;
+      --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --purple:#a855f7;
+      --green:#10b981; --red:#ef4444; --amber:#f59e0b;
+    }
     * { box-sizing:border-box; }
-    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:16px; max-width:1200px; margin:auto; }
-    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; border-bottom:1px solid var(--border); padding-bottom:12px; margin-bottom:16px; }
-    h1 { margin:0; font-size:20px; color:var(--accent); }
-    .badge { padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#064e3b; color:#6ee7b7; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(290px, 1fr)); gap:14px; margin-bottom:16px; }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; }
-    .card h2 { margin:0 0 10px; font-size:15px; color:#f8fafc; }
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); padding:14px; max-width:1240px; margin:auto; line-height:1.4; }
+    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:10px; border-bottom:1px solid var(--border); padding-bottom:12px; margin-bottom:14px; }
+    h1 { margin:0; font-size:19px; background:linear-gradient(90deg,#38bdf8,#a855f7); -webkit-background-clip:text; -webkit-text-fill-color:transparent; font-weight:800; }
+    .badge { padding:5px 11px; border-radius:999px; font-size:11px; font-weight:700; background:#064e3b; color:#6ee7b7; border:1px solid #047857; white-space:nowrap; }
+    .venue-strip { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:12px; margin-bottom:14px; }
+    .venue-tile { background:linear-gradient(145deg, var(--card), var(--card2)); border:1px solid var(--border); border-radius:12px; padding:12px 14px; }
+    .venue-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }
+    .venue-title { font-size:13px; font-weight:700; color:#e2e8f0; }
+    .venue-price { font-size:20px; font-weight:800; color:#f8fafc; letter-spacing:-0.3px; }
+    .venue-sub { font-size:11px; color:var(--muted); margin-top:4px; }
+    .quick-bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:10px 12px; margin-bottom:14px; }
+    .quick-bar button { margin:0; width:auto; padding:7px 12px; font-size:12px; border-radius:8px; }
+    .quick-bar a { font-size:12px; font-weight:600; padding:6px 10px; border-radius:8px; background:#0b1325; border:1px solid var(--border); color:var(--accent); text-decoration:none; }
+    .quick-msg { font-size:11px; color:#38bdf8; margin-left:auto; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(285px, 1fr)); gap:14px; margin-bottom:14px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:14px; }
+    .card h2 { margin:0 0 10px; font-size:15px; color:#f8fafc; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
     label { display:block; font-size:12px; color:var(--muted); margin:8px 0 4px; }
     select, input { width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#020617; color:var(--text); font-size:13px; }
-    button { margin-top:12px; width:100%; padding:10px; border:none; border-radius:8px; background:var(--accent); color:#020617; font-weight:700; cursor:pointer; font-size:13px; }
+    button { margin-top:12px; width:100%; padding:10px; border:none; border-radius:8px; background:var(--accent); color:#020617; font-weight:700; cursor:pointer; font-size:13px; transition:opacity .15s; }
+    button:hover { opacity:0.92; }
     button.planner-btn { background:var(--purple); color:#fff; }
     button.green-btn { background:var(--green); color:#020617; }
+    button.amber-btn { background:var(--amber); color:#020617; }
     button:disabled { opacity:0.5; cursor:wait; }
-    table { width:100%; border-collapse:collapse; font-size:12px; margin-top:10px; }
-    th, td { padding:8px; border-bottom:1px solid var(--border); text-align:left; vertical-align:top; }
-    th { color:var(--muted); font-weight:600; }
-    .status-pill { padding:2px 8px; border-radius:6px; font-size:11px; font-weight:600; display:inline-block; }
+    table { width:100%; border-collapse:collapse; font-size:12px; margin-top:6px; }
+    th, td { padding:8px 7px; border-bottom:1px solid var(--border); text-align:left; vertical-align:top; }
+    th { color:var(--muted); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:0.3px; }
+    .status-pill { padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700; display:inline-block; white-space:nowrap; }
     .ok { background:#064e3b; color:#6ee7b7; }
     .warn { background:#78350f; color:#fcd34d; }
     .bad { background:#7f1d1d; color:#fca5a5; }
     .info { background:#1e3a8a; color:#93c5fd; }
-    .log { font-family:monospace; font-size:12px; background:#020617; padding:10px; border-radius:8px; margin-top:10px; max-height:170px; overflow:auto; white-space:pre-wrap; }
-    .table-wrap { overflow-x:auto; }
+    .log { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; background:#020617; padding:10px; border-radius:8px; margin-top:10px; max-height:160px; overflow:auto; white-space:pre-wrap; border:1px solid #1e293b; }
+    .table-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; }
     a { color:var(--accent); text-decoration:none; }
+    @media (max-width:600px) {
+      body { padding:10px; }
+      h1 { font-size:17px; }
+      .quick-msg { width:100%; margin-left:0; margin-top:4px; }
+    }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <h1>AlphaPulse AI Research Lab — Auto-Pilot</h1>
-      <div style="font-size:12px;color:var(--muted)" id="serverMeta">Loading status (IST)...</div>
+      <h1>AlphaPulse AI Research Lab — Modern Auto-Pilot</h1>
+      <div style="font-size:12px;color:var(--muted);margin-top:3px;" id="serverMeta">Loading status (IST)...</div>
       <div style="font-size:11px;color:#38bdf8;margin-top:3px;" id="autoMeta">Auto-Pilot: Initializing...</div>
     </div>
     <span class="badge">PAPER & RESEARCH ONLY • REAL ORDERS DISABLED</span>
   </header>
 
-  <div class="card" style="border-color:#065f46;">
-    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
-      <h2 style="margin:0;">Ongoing Live Forward Paper Validator (Phase 3B)</h2>
-      <div style="display:flex;gap:10px;align-items:center;">
-        <a href="/api/handoff/approved-cards" target="_blank" style="font-size:12px;font-weight:600;">Handoff JSON ↗</a>
-        <a href="/api/reports/monthly" target="_blank" style="font-size:12px;font-weight:600;">Monthly Report ↗</a>
-        <a href="/api/backup/export" style="font-size:12px;font-weight:600;">Backup ⬇</a>
-        <button id="btnPaper" class="green-btn" style="width:auto;margin:0;padding:6px 12px;" onclick="runPaperEval()">Evaluate Forward Paper Now</button>
+  <div class="venue-strip">
+    <div class="venue-tile">
+      <div class="venue-head">
+        <span class="venue-title">BINANCE USD-M • BTCUSDT</span>
+        <span id="binanceHealthPill" class="status-pill info">CHECKING</span>
       </div>
+      <div class="venue-price" id="binancePrice">$—</div>
+      <div class="venue-sub" id="binanceSub">Waiting for live collector...</div>
     </div>
+    <div class="venue-tile">
+      <div class="venue-head">
+        <span class="venue-title">DELTA INDIA • BTCUSD</span>
+        <span id="deltaHealthPill" class="status-pill info">CHECKING</span>
+      </div>
+      <div class="venue-price" id="deltaPrice">$—</div>
+      <div class="venue-sub" id="deltaSub">Waiting for live collector...</div>
+    </div>
+  </div>
+
+  <div class="quick-bar">
+    <button id="btnPollNow" onclick="runPollNow()">Poll Live Now</button>
+    <button id="btnHealGaps" class="amber-btn" onclick="runHealGaps()">Heal Gaps Now</button>
+    <button id="btnPaper" class="green-btn" onclick="runPaperEval()">Evaluate Paper</button>
+    <a href="/api/handoff/approved-cards" target="_blank">Handoff JSON ↗</a>
+    <a href="/api/reports/monthly" target="_blank">Monthly Report ↗</a>
+    <a href="/api/backup/export">Backup ⬇</a>
+    <span class="quick-msg" id="quickMsg">Smart Boundary Polling active</span>
+  </div>
+
+  <div class="card" style="border-color:#065f46;">
+    <h2>
+      <span>Ongoing Live Forward Paper Validator</span>
+      <span style="font-size:11px;color:var(--muted);font-weight:500;">Frozen Rules • Strict LIVE Firewall</span>
+    </h2>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Frozen Rule Card</th><th>Live State</th><th>Actionable Levels (Entry / SL / T1 / T2)</th><th>Live Paper Metrics</th><th>Evidence Status</th></tr></thead>
-        <tbody id="paperBody"><tr><td colspan="5" style="color:#9ca3af">Loading enrolled frozen trials...</td></tr></tbody>
+        <thead><tr><th>Frozen Rule Card</th><th>Live State</th><th>Actionable Levels (Entry / SL / T1 / T2)</th><th>Live Paper Metrics</th><th>Evidence</th></tr></thead>
+        <tbody id="paperBody"><tr><td colspan="5" style="color:#94a3b8">Loading enrolled frozen trials...</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -84,8 +129,8 @@
     </div>
 
     <div class="card" style="margin-bottom:0;border-color:#581c87;">
-      <h2>2. Autonomous AI Planner (Phase 2)</h2>
-      <p style="font-size:12px;color:var(--muted);margin:0 0 6px;">6 Setup Families × Regimes × Flexible SL/T1/T2/Trail → DEV Stability → Frozen VAL → Locked Holdout → Auto-Enroll to Live Paper</p>
+      <h2>2. Autonomous AI Planner</h2>
+      <p style="font-size:12px;color:var(--muted);margin:0 0 6px;">6 Setup Families × Regimes × Flexible SL/T1/T2/Cost-BE → DEV Purged → Frozen VAL → Locked Holdout → Live Paper</p>
       <label>Exchange</label>
       <select id="planExchange">
         <option value="BINANCE_UM">BINANCE_UM (BTCUSDT)</option>
@@ -139,7 +184,20 @@
     <div class="table-wrap">
       <table>
         <thead><tr><th>Run ID</th><th>Venue / TF</th><th>Tested / Promoted / Overlap</th><th>Created (UTC)</th><th>Downloads</th></tr></thead>
-        <tbody id="runsBody"><tr><td colspan="5" style="color:#9ca3af">No autonomous planner runs yet.</td></tr></tbody>
+        <tbody id="runsBody"><tr><td colspan="5" style="color:#94a3b8">No autonomous planner runs yet.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span>AI Research Memory (Auto-Skipped Dead Hypotheses)</span>
+      <span id="memCount" style="font-size:11px;color:var(--muted);font-weight:500;">0 tracked</span>
+    </h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Venue / TF</th><th>Setup & Side</th><th>Regime</th><th>Fails</th><th>Last DEV/VAL PF</th><th>Status</th></tr></thead>
+        <tbody id="memoryBody"><tr><td colspan="6" style="color:#94a3b8">No failed hypotheses logged in memory yet.</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -149,34 +207,78 @@ async function refreshStatus() {
   const r = await fetch('/api/status');
   const d = await r.json();
   document.getElementById('serverMeta').textContent =
-    `v${d.version} | DB: ${d.db_backend || 'SQLITE'} | Server IST: ${d.server_time_ist} | Restarts: ${d.restart_count} | Live Collector: ${d.live_collector_enabled ? 'ON' : 'OFF'} | Auto-Pilot: ${d.autopilot_status ? d.autopilot_status.job : 'ON'}`;
+    `v${d.version} | DB: ${d.db_backend || 'SQLITE'} | IST: ${d.server_time_ist} | Restarts: ${d.restart_count} | Collector: ${d.live_collector_enabled ? 'ON' : 'OFF'}`;
 
   const ap = d.autopilot_status || {};
-  const lr = d.last_auto_research ? ` | Last Weekly Run: ${d.last_auto_research.utc}` : '';
+  const lr = d.last_auto_research ? ` | Last Weekly: ${d.last_auto_research.utc}` : '';
+  document.getElementById('autoMeta').textContent = `Auto-Pilot [${ap.job || 'IDLE'}]: ${ap.detail || 'Ready'}${lr}`;
+
+  // Update Live Market & Collector Health Strip
   const lm = d.live_microstructure || {};
-  const bMark = lm.BINANCE_UM && lm.BINANCE_UM.mark_price ? ` | BTC Mark: $${lm.BINANCE_UM.mark_price} (Fund: ${lm.BINANCE_UM.last_funding_rate_pct}%)` : '';
-  document.getElementById('autoMeta').textContent = `Auto-Pilot [${ap.job || 'IDLE'}]: ${ap.detail || 'Ready'}${lr}${bMark}`;
+  const ch = d.collector_health || {};
+  const cd = ch.venue_cooldown_remaining_sec || {};
+  const errs = ch.last_venue_error || {};
+
+  const bm = lm.BINANCE_UM || {};
+  document.getElementById('binancePrice').textContent = bm.mark_price ? `$${Number(bm.mark_price).toLocaleString()}` : '$—';
+  const bPill = document.getElementById('binanceHealthPill');
+  if ((cd.BINANCE_UM || 0) > 0) {
+    bPill.className = 'status-pill bad'; bPill.textContent = `COOLDOWN ${cd.BINANCE_UM}s`;
+  } else if (errs.BINANCE_UM) {
+    bPill.className = 'status-pill warn'; bPill.textContent = 'RETRYING';
+  } else {
+    bPill.className = 'status-pill ok'; bPill.textContent = 'LIVE OK';
+  }
+  document.getElementById('binanceSub').textContent = errs.BINANCE_UM
+    ? `Last issue: ${errs.BINANCE_UM} • Mirror: ${(ch.active_binance_host || '').replace('https://','')}`
+    : `8h Funding: ${bm.last_funding_rate_pct ?? '—'}% • Mirror: ${(ch.active_binance_host || 'fapi.binance.com').replace('https://','')}`;
+
+  const dm = lm.DELTA_INDIA || {};
+  document.getElementById('deltaPrice').textContent = dm.mark_price ? `$${Number(dm.mark_price).toLocaleString()}` : '$—';
+  const dPill = document.getElementById('deltaHealthPill');
+  if ((cd.DELTA_INDIA || 0) > 0) {
+    dPill.className = 'status-pill bad'; dPill.textContent = `COOLDOWN ${cd.DELTA_INDIA}s`;
+  } else if (errs.DELTA_INDIA) {
+    dPill.className = 'status-pill warn'; dPill.textContent = 'RETRYING';
+  } else {
+    dPill.className = 'status-pill ok'; dPill.textContent = 'LIVE OK';
+  }
+  document.getElementById('deltaSub').textContent = errs.DELTA_INDIA
+    ? `Last issue: ${errs.DELTA_INDIA}`
+    : `Funding: ${dm.funding_rate_pct ?? '—'}% • OI: ${dm.open_interest ? Number(dm.open_interest).toLocaleString() : '—'}`;
+
+  if (ch.next_poll_in_sec) {
+    document.getElementById('quickMsg').textContent = `Next boundary poll in ~${Math.round(ch.next_poll_in_sec)}s`;
+  }
 
   const tbody = document.getElementById('coverageBody');
   tbody.innerHTML = !d.coverage.length
-    ? '<tr><td colspan="7" style="color:#9ca3af">No candles imported yet. Use Panel 1 first.</td></tr>'
+    ? '<tr><td colspan="7" style="color:#94a3b8">No candles imported yet. Use Panel 1 first.</td></tr>'
     : d.coverage.map(c => `<tr><td><b>${c.exchange}</b></td><td>${c.symbol}</td><td>${c.timeframe}</td><td>${c.total_bars} (${c.backfill_bars} / ${c.live_bars})</td><td>${c.first_open_ist || '-'} → ${c.last_close_ist || '-'}</td><td>${c.gap_count || 0} / ${c.duplicate_count || 0}</td><td><span class="status-pill ${c.status === 'HEALTHY' ? 'ok' : 'warn'}">${c.status || 'OK'}</span></td></tr>`).join('');
+
+  // Research Memory table
+  const mem = d.research_memory || [];
+  document.getElementById('memCount').textContent = `${mem.length} tracked`;
+  const mb = document.getElementById('memoryBody');
+  mb.innerHTML = !mem.length
+    ? '<tr><td colspan="6" style="color:#94a3b8">No failed hypotheses logged in memory yet.</td></tr>'
+    : mem.map(m => `<tr><td><b>${m.exchange}</b> ${m.timeframe}</td><td>${m.setup_family} (${m.side})</td><td>${m.regime}</td><td><b>${m.fail_count}</b></td><td>${Number(m.last_dev_pf||0).toFixed(2)} / ${Number(m.last_val_pf||0).toFixed(2)}</td><td><span class="status-pill ${m.fail_count >= 3 ? 'bad' : 'warn'}">${m.fail_count >= 3 ? 'AUTO-SKIP' : m.last_status}</span></td></tr>`).join('');
 
   const pr = await fetch('/api/paper/trials');
   const pd = await pr.json();
   const pb = document.getElementById('paperBody');
   if (!pd.trials.length) {
-    pb.innerHTML = '<tr><td colspan="5" style="color:#9ca3af">No frozen FORWARD TESTING rules enrolled yet. Run Autonomous AI Planner below.</td></tr>';
+    pb.innerHTML = '<tr><td colspan="5" style="color:#94a3b8">No frozen FORWARD TESTING rules enrolled yet. Run Autonomous AI Planner below.</td></tr>';
   } else {
     pb.innerHTML = pd.trials.map(t => {
       const sd = t.state_details || {};
       const pm = t.paper_metrics || {};
       const stCls = t.current_state === 'ENTRY TRIGGERED' ? 'ok' : (t.current_state === 'ENTRY READY' ? 'info' : (t.current_state === 'NO TRADE' ? 'bad' : 'warn'));
       const evCls = t.evidence_status === 'PAPER APPROVED' ? 'ok' : (t.evidence_status === 'FORWARD TESTING' ? 'info' : 'bad');
-      const lvls = sd.entry ? `Entry: <b>${sd.entry}</b> | SL: ${sd.sl}<br>T1: ${sd.t1} | T2: ${sd.t2}<br><small>${sd.trail_rule || ''}</small>` : `<small style="color:#9ca3af">${sd.message || sd.reason || 'Waiting for signal'}</small>`;
+      const lvls = sd.entry ? `Entry: <b>${sd.entry}</b> | SL: ${sd.sl}<br>T1: ${sd.t1} | T2: ${sd.t2}<br><small>${sd.trail_rule || ''}</small>` : `<small style="color:#94a3b8">${sd.message || sd.reason || 'Waiting for signal'}</small>`;
       return `<tr>
-        <td><b>${t.exp_id}</b><br>${t.exchange} ${t.symbol} ${t.timeframe}<br><small style="color:#9ca3af">${t.setup_family} (${t.side}) • ${t.regime}</small></td>
-        <td><span class="status-pill ${stCls}">${t.current_state}</span><br><small style="color:#9ca3af">${t.last_evaluated_ist || '-'}</small></td>
+        <td><b>${t.exp_id}</b><br>${t.exchange} ${t.symbol} ${t.timeframe}<br><small style="color:#94a3b8">${t.setup_family} (${t.side}) • ${t.regime}</small></td>
+        <td><span class="status-pill ${stCls}">${t.current_state}</span><br><small style="color:#94a3b8">${t.last_evaluated_ist || '-'}</small></td>
         <td>${lvls}</td>
         <td>Closed: <b>${pm.closed_trades || 0}</b> | Open: ${pm.open_trades || 0}<br>Net: <b>${pm.net_r || 0}R</b> | PF: ${pm.profit_factor || 0}</td>
         <td><span class="status-pill ${evCls}">${t.evidence_status}</span><br><a href="/api/export/rule-card/${t.exp_id}">JSON Card</a></td>
@@ -188,8 +290,31 @@ async function refreshStatus() {
   const rd = await rr.json();
   const rb = document.getElementById('runsBody');
   rb.innerHTML = !rd.runs.length
-    ? '<tr><td colspan="5" style="color:#9ca3af">No planner runs yet.</td></tr>'
+    ? '<tr><td colspan="5" style="color:#94a3b8">No planner runs yet.</td></tr>'
     : rd.runs.map(x => `<tr><td><b>${x.run_id}</b></td><td>${x.exchange} ${x.symbol} ${x.timeframe}</td><td>${x.total_hypotheses_tested} tested • <b>${x.promoted_count} promoted</b> • ${x.overlap_excluded_count} overlap</td><td>${x.created_at_utc}</td><td><a href="/api/planner/report/${x.run_id}?fmt=md">.md</a> | <a href="/api/planner/report/${x.run_id}?fmt=csv">CSV</a> | <a href="/api/planner/report/${x.run_id}?fmt=json">JSON</a></td></tr>`).join('');
+}
+
+async function runPollNow() {
+  const btn = document.getElementById('btnPollNow'); const msg = document.getElementById('quickMsg');
+  btn.disabled = true; msg.textContent = 'Polling Binance & Delta live...';
+  try {
+    await fetch('/api/live/poll-now', { method:'POST' });
+    await refreshStatus();
+    msg.textContent = 'Live poll complete!';
+  } catch (e) { msg.textContent = 'Poll error: ' + e; }
+  btn.disabled = false;
+}
+
+async function runHealGaps() {
+  const btn = document.getElementById('btnHealGaps'); const msg = document.getElementById('quickMsg');
+  btn.disabled = true; msg.textContent = 'Healing recent gaps via REST...';
+  try {
+    const r = await fetch('/api/autopilot/heal-gaps', { method:'POST' });
+    const d = await r.json();
+    await refreshStatus();
+    msg.textContent = d.note || `Gap recovery done (${d.healed_count || 0} series checked).`;
+  } catch (e) { msg.textContent = 'Heal error: ' + e; }
+  btn.disabled = false;
 }
 
 async function runPaperEval() {
@@ -233,6 +358,7 @@ async function runSimulation() {
 }
 
 refreshStatus();
+setInterval(refreshStatus, 60000);
 </script>
 </body>
 </html>
