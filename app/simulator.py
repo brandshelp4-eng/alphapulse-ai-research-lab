@@ -9,6 +9,7 @@ Fixes from Independent Audit:
 """
 
 import uuid
+from app import ENGINE_VERSION
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -133,30 +134,180 @@ def generate_eligible_signals(
     return [int(i) for i in np.where(mask)[0]]
 
 
+def compute_initial_sl_and_risk(
+    entry_px: float, side: int, sl_mode: str, sl_atr: float, sig_atr: float, sig_swing: float,
+) -> Tuple[float, float]:
+    """Shared causal SL/risk calculator used identically by simulator.py and paper_validator.py (V45-02)."""
+    if sl_mode == "SWING":
+        risk = abs(entry_px - sig_swing)
+        if risk <= 0.3 * sig_atr or risk > 3.5 * sig_atr:
+            risk = sl_atr * sig_atr
+        sl_px = entry_px - side * risk
+    else:
+        risk = sl_atr * sig_atr
+        sl_px = entry_px - side * risk
+    return float(sl_px), float(risk)
+
+
+def _get_valid_5m_children(parent_open_ms: int, parent_close_ms: int, df_5m: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """
+    V45-06 Fix: Validates exact, unique, contiguous 5m sub-candle grid for [parent_open_ms, parent_close_ms).
+    Rejects misaligned offsets (e.g. 0, 2.5, 10m), duplicates, or missing slots.
+    """
+    if df_5m is None or df_5m.empty:
+        return None
+    span = parent_close_ms - parent_open_ms
+    if span <= 0 or (span % 300_000) != 0:
+        return None
+    expected_5m = int(span // 300_000)
+    sub = df_5m[(df_5m["open_time_utc"] >= parent_open_ms) & (df_5m["open_time_utc"] < parent_close_ms)].sort_values("open_time_utc")
+    if len(sub) != expected_5m:
+        return None
+    opens = sub["open_time_utc"].astype("int64").tolist()
+    closes = sub["close_time_utc"].astype("int64").tolist()
+    exp_opens = [parent_open_ms + k * 300_000 for k in range(expected_5m)]
+    exp_closes = [parent_open_ms + (k + 1) * 300_000 for k in range(expected_5m)]
+    if opens != exp_opens or closes != exp_closes:
+        return None
+    return sub
+
+
 def _resolve_intrabar_order(
     side: int, sl_px: float, target_px: float,
     bar_open_ms: int, bar_close_ms: int, df_5m: Optional[pd.DataFrame],
 ) -> Tuple[str, bool]:
     """
-    Resolves intrabar SL vs Target order ONLY if complete 5m sub-candle coverage exists
-    starting exactly at bar_open_ms with zero missing 5m bars. Otherwise conservative SL-first + ambiguity logged.
+    Resolves intrabar SL vs Target order ONLY if exact, unique, contiguous 5m sub-candle coverage exists.
+    Otherwise conservative SL-first + ambiguity logged.
     """
-    if df_5m is not None and not df_5m.empty:
-        sub = df_5m[(df_5m["open_time_utc"] >= bar_open_ms) & (df_5m["close_time_utc"] <= bar_close_ms)].sort_values("open_time_utc")
-        expected_5m = max(1, (bar_close_ms - bar_open_ms) // 300_000)
-        # Strict completeness check: must have ALL expected 5m sub-candles starting at bar_open_ms
-        if len(sub) < expected_5m or int(sub["open_time_utc"].iloc[0]) != bar_open_ms:
+    sub = _get_valid_5m_children(bar_open_ms, bar_close_ms, df_5m)
+    if sub is None:
+        return "SL_FIRST", True
+    for r in sub.itertuples(index=False):
+        hit_sl = (r.low <= sl_px) if side == 1 else (r.high >= sl_px)
+        hit_tg = (r.high >= target_px) if side == 1 else (r.low <= target_px)
+        if hit_sl and hit_tg:
             return "SL_FIRST", True
-        for r in sub.itertuples(index=False):
-            hit_sl = (r.low <= sl_px) if side == 1 else (r.high >= sl_px)
-            hit_tg = (r.high >= target_px) if side == 1 else (r.low <= target_px)
-            if hit_sl and hit_tg:
-                return "SL_FIRST", True
-            if hit_sl:
-                return "SL_FIRST", False
-            if hit_tg:
-                return "TARGET_FIRST", False
+        if hit_sl:
+            return "SL_FIRST", False
+        if hit_tg:
+            return "TARGET_FIRST", False
     return "SL_FIRST", True
+
+
+def _step_5m_events(
+    side: int, entry_px: float, risk: float, sl_px: float,
+    t1_px: float, t2_px: float, t3_px: Optional[float], stage: int,
+    t1_r: float, t2_r: float, t3_r: Optional[float],
+    t1_part: float, t2_part: float, sub_5m: pd.DataFrame,
+) -> Dict[str, Any]:
+    """
+    V45-01 Fix: Chronologically steps through valid 5m children inside a parent bar when both
+    SL and a target are touched. Under NEXT_PARENT_BAR, the active pre-bar sl_px remains armed
+    across all 5m children after T1/T2 hits so a subsequent 5m SL hit closes remaining qty immediately!
+    """
+    realized_delta = 0.0
+    t1_hit_now = t2_hit_now = t3_hit_now = False
+    closed_reason = None
+    ambiguity = False
+    cur_stage = stage
+    sub_mfe = -1e9
+    sub_mae = 1e9
+
+    def _rem_w(st: int) -> float:
+        if st <= 0:
+            return 1.0
+        rem1 = max(0.0, 1.0 - t1_part)
+        if st == 1:
+            return rem1
+        return max(0.0, rem1 - min(rem1, t2_part))
+
+    for r in sub_5m.itertuples(index=False):
+        # V451-01 Fix: Check child opening gap-through SL FIRST and fill at child open!
+        r_open = float(r.open)
+        r_gapped_sl = (r_open <= sl_px) if side == 1 else (r_open >= sl_px)
+        if r_gapped_sl:
+            open_r = side * (r_open - entry_px) / risk
+            sub_mfe = max(sub_mfe, open_r)
+            sub_mae = min(sub_mae, open_r)
+            realized_delta += _rem_w(cur_stage) * open_r
+            closed_reason = "SL_AFTER_T1" if cur_stage >= 1 else "SL_BEFORE_T1"
+            break
+        # V452-05 Fix: Accumulate causal MFE/MAE only up to and including the active/exit 5m child
+        c_fav = side * ((float(r.high) if side == 1 else float(r.low)) - entry_px) / risk
+        c_adv = side * ((float(r.low) if side == 1 else float(r.high)) - entry_px) / risk
+        sub_mfe = max(sub_mfe, c_fav)
+        sub_mae = min(sub_mae, c_adv)
+        r_sl = (r.low <= sl_px) if side == 1 else (r.high >= sl_px)
+        act_tg = t3_px if (cur_stage == 2 and t3_px is not None) else (t2_px if cur_stage == 1 else t1_px)
+        r_tg = (r.high >= act_tg) if side == 1 else (r.low <= act_tg)
+
+        if r_sl and r_tg:
+            ambiguity = True
+            realized_delta += _rem_w(cur_stage) * (side * (sl_px - entry_px) / risk)
+            closed_reason = "SL_AFTER_T1" if cur_stage >= 1 else "SL_BEFORE_T1"
+            break
+        if r_sl:
+            realized_delta += _rem_w(cur_stage) * (side * (sl_px - entry_px) / risk)
+            closed_reason = "SL_AFTER_T1" if cur_stage >= 1 else "SL_BEFORE_T1"
+            break
+        if r_tg:
+            if cur_stage == 0:
+                t1_hit_now = True
+                realized_delta += t1_part * t1_r
+                cur_stage = 1
+                if (r.high >= t2_px) if side == 1 else (r.low <= t2_px):
+                    t2_hit_now = True
+                    rem1 = _rem_w(1)
+                    if t3_px is not None and t2_part < 1.0:
+                        leg2 = min(rem1, t2_part)
+                        realized_delta += leg2 * t2_r
+                        rem2 = max(0.0, rem1 - leg2)
+                        if rem2 <= 1e-9:
+                            closed_reason = "T2"
+                            break
+                        cur_stage = 2
+                        if (r.high >= t3_px) if side == 1 else (r.low <= t3_px):
+                            t3_hit_now = True
+                            realized_delta += rem2 * float(t3_r)
+                            closed_reason = "T3"
+                            break
+                    else:
+                        realized_delta += rem1 * t2_r
+                        closed_reason = "T2"
+                        break
+            elif cur_stage == 1:
+                t2_hit_now = True
+                rem1 = _rem_w(1)
+                if t3_px is not None and t2_part < 1.0:
+                    leg2 = min(rem1, t2_part)
+                    realized_delta += leg2 * t2_r
+                    rem2 = max(0.0, rem1 - leg2)
+                    if rem2 <= 1e-9:
+                        closed_reason = "T2"
+                        break
+                    cur_stage = 2
+                    if (r.high >= t3_px) if side == 1 else (r.low <= t3_px):
+                        t3_hit_now = True
+                        realized_delta += rem2 * float(t3_r)
+                        closed_reason = "T3"
+                        break
+                else:
+                    realized_delta += rem1 * t2_r
+                    closed_reason = "T2"
+                    break
+            elif cur_stage == 2 and t3_px is not None:
+                t3_hit_now = True
+                realized_delta += _rem_w(2) * float(t3_r)
+                closed_reason = "T3"
+                break
+
+    return {
+        "stage": cur_stage, "realized_delta": realized_delta,
+        "t1_hit_now": t1_hit_now, "t2_hit_now": t2_hit_now, "t3_hit_now": t3_hit_now,
+        "closed_reason": closed_reason, "ambiguity": ambiguity, "rem_w": _rem_w(cur_stage),
+        "sub_mfe": sub_mfe, "sub_mae": sub_mae,
+    }
 
 
 def replay_entries(
@@ -255,15 +406,8 @@ def replay_entries(
                 missed_fills += 1
                 continue
 
-        if sl_mode == "SWING":
-            raw_sl = float(sw_l[sig_idx]) if side == 1 else float(sw_h[sig_idx])
-            risk = abs(entry_px - raw_sl)
-            if risk <= 0.3 * atr[sig_idx] or risk > 3.5 * atr[sig_idx]:
-                risk = sl_atr * float(atr[sig_idx])
-            sl_px = entry_px - side * risk
-        else:
-            risk = sl_atr * float(atr[sig_idx])
-            sl_px = entry_px - side * risk
+        raw_sl = float(sw_l[sig_idx]) if side == 1 else float(sw_h[sig_idx])
+        sl_px, risk = compute_initial_sl_and_risk(entry_px, side, sl_mode, sl_atr, float(atr[sig_idx]), raw_sl)
 
         t1_px = entry_px + side * (t1_r * risk)
         t2_px = entry_px + side * (t2_r * risk)
@@ -293,6 +437,7 @@ def replay_entries(
                 funding_events_applied += 1
 
             bar_o = float(o[j])
+            prev_mfe, prev_mae = cur_mfe, cur_mae
             fav_r = side * ((float(h[j]) if side == 1 else float(l[j])) - entry_px) / risk
             adv_r = side * ((float(l[j]) if side == 1 else float(h[j])) - entry_px) / risk
             cur_mfe = max(cur_mfe, fav_r)
@@ -310,15 +455,50 @@ def replay_entries(
             else:
                 sl_fill_px = sl_px
                 if hit_sl and hit_tg:
-                    order, is_amb = _resolve_intrabar_order(
-                        side, sl_px, active_target, int(open_ms_arr[j]), int(close_ms_arr[j]), df_5m
-                    )
-                    if is_amb:
+                    sub_5m = _get_valid_5m_children(int(open_ms_arr[j]), int(close_ms_arr[j]), df_5m)
+                    if sub_5m is None:
                         ambiguity_count += 1
-                    if order == "SL_FIRST":
                         hit_tg = False
                     else:
+                        cur_st = 2 if t2_done else (1 if t1_done else 0)
+                        ev5 = _step_5m_events(side, entry_px, risk, sl_px, t1_px, t2_px, t3_px, cur_st, t1_r, t2_r, t3_r, t1_partial_pct, t2_partial_pct, sub_5m)
+                        if ev5["sub_mfe"] > -1e8:
+                            cur_mfe = max(prev_mfe, ev5["sub_mfe"])
+                        if ev5["sub_mae"] < 1e8:
+                            cur_mae = min(prev_mae, ev5["sub_mae"])
+                        if ev5["ambiguity"]:
+                            ambiguity_count += 1
+                        realized_r += ev5["realized_delta"]
+                        if ev5["t1_hit_now"]:
+                            t1_hits += 1
+                            t1_done = True
+                        if ev5["t2_hit_now"]:
+                            t2_hits += 1
+                            t2_done = True
+                        if ev5["t3_hit_now"]:
+                            t3_hits += 1
+                        rem_w = ev5["rem_w"]
+                        if ev5["closed_reason"] is not None:
+                            cost_r = (total_cost_pct * entry_px) / risk
+                            trades_r.append(realized_r - cost_r - funding_r)
+                            mfe_list.append(cur_mfe)
+                            mae_list.append(cur_mae)
+                            if ev5["closed_reason"] == "SL_AFTER_T1":
+                                sl_after_t1 += 1
+                            elif ev5["closed_reason"] == "SL_BEFORE_T1":
+                                sl_before_t1 += 1
+                            next_free_bar = j + 1
+                            break
+                        if ev5["t2_hit_now"] and t3_px is not None:
+                            sl_px = max(sl_px, t1_px) if side == 1 else min(sl_px, t1_px)
+                        elif ev5["t1_hit_now"]:
+                            if trail_mode == "MOVE_TO_COST_BE_AT_T1":
+                                cost_be = entry_px + side * (entry_px * total_cost_pct)
+                                sl_px = max(sl_px, cost_be) if side == 1 else min(sl_px, cost_be)
+                            elif trail_mode in ("MOVE_TO_BE_AT_T1", "MOVE_TO_BE_AT_1R"):
+                                sl_px = max(sl_px, entry_px) if side == 1 else min(sl_px, entry_px)
                         hit_sl = False
+                        hit_tg = False
 
             if hit_sl:
                 rem_r = side * (sl_fill_px - entry_px) / risk
@@ -367,24 +547,55 @@ def replay_entries(
                 hit_t2_same = (h[j] >= t2_px) if side == 1 else (l[j] <= t2_px)
                 if hit_t2_same:
                     t2_hits += 1
-                    cost_r = (total_cost_pct * entry_px) / risk
-                    trades_r.append(realized_r + rem_w * t2_r - cost_r - funding_r)
-                    mfe_list.append(cur_mfe)
-                    mae_list.append(cur_mae)
-                    next_free_bar = j + 1
-                    break
+                    if t3_px is not None and t2_partial_pct < 1.0:
+                        leg2_w = min(rem_w, t2_partial_pct)
+                        realized_r += leg2_w * t2_r
+                        rem_w = max(0.0, rem_w - leg2_w)
+                        if rem_w <= 1e-9:
+                            # AUD01-06 Fix: Zero runner remaining -> close cleanly at T2 (never count T3!)
+                            cost_r = (total_cost_pct * entry_px) / risk
+                            trades_r.append(realized_r - cost_r - funding_r)
+                            mfe_list.append(cur_mfe)
+                            mae_list.append(cur_mae)
+                            next_free_bar = j + 1
+                            break
+                        t2_done = True
+                        sl_px = max(sl_px, t1_px) if side == 1 else min(sl_px, t1_px)
+                        hit_t3_same = (h[j] >= t3_px) if side == 1 else (l[j] <= t3_px)
+                        if hit_t3_same:
+                            t3_hits += 1
+                            cost_r = (total_cost_pct * entry_px) / risk
+                            trades_r.append(realized_r + rem_w * float(t3_r) - cost_r - funding_r)
+                            mfe_list.append(cur_mfe)
+                            mae_list.append(cur_mae)
+                            next_free_bar = j + 1
+                            break
+                    else:
+                        cost_r = (total_cost_pct * entry_px) / risk
+                        trades_r.append(realized_r + rem_w * t2_r - cost_r - funding_r)
+                        mfe_list.append(cur_mfe)
+                        mae_list.append(cur_mae)
+                        next_free_bar = j + 1
+                        break
             elif hit_tg and t1_done and not t2_done:
                 t2_hits += 1
                 if t3_px is not None and t2_partial_pct < 1.0:
-                    t2_done = True
                     leg2_w = min(rem_w, t2_partial_pct)
                     realized_r += leg2_w * t2_r
                     rem_w = max(0.0, rem_w - leg2_w)
+                    if rem_w <= 1e-9:
+                        # AUD01-06 Fix: Zero runner remaining -> close cleanly at T2 (never count T3!)
+                        cost_r = (total_cost_pct * entry_px) / risk
+                        trades_r.append(realized_r - cost_r - funding_r)
+                        mfe_list.append(cur_mfe)
+                        mae_list.append(cur_mae)
+                        next_free_bar = j + 1
+                        break
+                    t2_done = True
                     sl_px = max(sl_px, t1_px) if side == 1 else min(sl_px, t1_px)
                     hit_t3_same = (h[j] >= t3_px) if side == 1 else (l[j] <= t3_px)
-                    if hit_t3_same or rem_w <= 1e-9:
-                        if hit_t3_same:
-                            t3_hits += 1
+                    if hit_t3_same:
+                        t3_hits += 1
                         cost_r = (total_cost_pct * entry_px) / risk
                         trades_r.append(realized_r + rem_w * float(t3_r) - cost_r - funding_r)
                         mfe_list.append(cur_mfe)
@@ -502,7 +713,7 @@ def build_versioned_rule_card(
 ) -> Dict[str, Any]:
     now_utc = datetime.now(timezone.utc)
     return {
-        "schema_version": "alphapulse_rule_card_v2",
+        "schema_version": "alphapulse_rule_card_v2", "engine_version": ENGINE_VERSION,
         "exp_id": exp_id, "rule_version": rule_version,
         "venue": {"exchange": exchange, "contract": symbol, "timeframe": timeframe, "direction": side, "market_regime": regime},
         "setup": {
@@ -517,7 +728,7 @@ def build_versioned_rule_card(
             "t1_r": best_variant["t1_r"], "t1_partial_pct": best_variant["t1_partial_pct"],
             "t2_r": best_variant["t2_r"], "t2_partial_pct": best_variant.get("t2_partial_pct", 1.0),
             "t3_r": best_variant.get("t3_r"), "post_t1_sl_rule": best_variant["trail_mode"],
-            "max_hold_bars": best_variant["max_hold_bars"],
+            "max_hold_bars": best_variant["max_hold_bars"], "stop_activation_timing": "NEXT_PARENT_BAR",
         },
         "live_app_contract": {
             "allowed_states": ["WAIT", "ENTRY READY", "ENTRY TRIGGERED", "EXPIRED", "NO TRADE"],

@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
-from app import PAPER_AND_RESEARCH_ONLY, __version__
+from app import ENGINE_VERSION, PAPER_AND_RESEARCH_ONLY, __version__
 from app.db import LabDatabase
 import time
 from app.importers import (TF_MS, 
@@ -314,6 +314,8 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         cards = []
         for t in trials:
             if t["evidence_status"] not in allowed:
+                continue
+            if (t.get("rule_card") or {}).get("engine_version") != ENGINE_VERSION:
                 continue
             cov = cov_map.get((t["exchange"], t["symbol"], t["timeframe"]), {})
             last_ms = int(cov.get("last_close_ms") or 0)

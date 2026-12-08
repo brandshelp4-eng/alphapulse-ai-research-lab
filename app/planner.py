@@ -11,6 +11,7 @@ import hashlib
 import json
 import resource
 import uuid
+from app import ENGINE_VERSION
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -53,6 +54,36 @@ TM_GRAMMAR = [
 ]
 
 
+def _compute_ohlcv_content_hash(df: pd.DataFrame, end_idx: int) -> str:
+    """V45-04 Fix: Hashes full OHLCV slice content (not just count/endpoints) to detect any interior bar mutation."""
+    cols = ["open_time_utc", "close_time_utc", "open", "high", "low", "close", "volume"]
+    sub = df.iloc[:end_idx][cols]
+    h = hashlib.sha256()
+    for row in sub.itertuples(index=False, name=None):
+        h.update(repr(row).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _compute_full_lineage_hash(
+    ind_df: pd.DataFrame, holdout_end: int, holdout_end_ms: int,
+    df_5m: Optional[pd.DataFrame], funding_map: Optional[Dict[int, float]], engine_ver: str,
+) -> str:
+    """V451-03 Fix: Binds Holdout evidence to ENGINE_VERSION + parent OHLCV + 5m children + funding map."""
+    h = hashlib.sha256()
+    h.update(f"engine={engine_ver}|end={holdout_end_ms}|parent={_compute_ohlcv_content_hash(ind_df, holdout_end)}".encode("utf-8"))
+    if df_5m is not None and not df_5m.empty:
+        sub5 = df_5m[df_5m["close_time_utc"] <= holdout_end_ms]
+        h.update(f"|5m={_compute_ohlcv_content_hash(sub5, len(sub5))}".encode("utf-8"))
+    else:
+        h.update(b"|5m=NONE")
+    if funding_map:
+        scoped_f = sorted((int(k), round(float(v), 8)) for k, v in funding_map.items() if int(k) <= holdout_end_ms)
+        h.update(f"|fund={scoped_f}".encode("utf-8"))
+    else:
+        h.update(b"|fund=NONE")
+    return h.hexdigest()[:16]
+
+
 def resolve_immutable_splits(
     df: pd.DataFrame, exchange: str, symbol: str, timeframe: str, db: Optional[LabDatabase] = None, warmup: int = 220,
 ) -> Dict[str, int]:
@@ -91,12 +122,21 @@ def resolve_immutable_splits(
                 "locked_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             })
 
-    dev_end = int((close_arr <= dev_end_ms).sum())
-    val_end = int((close_arr <= val_end_ms).sum())
-    holdout_end = int((close_arr <= holdout_end_ms).sum())
-    dev_end = max(warmup + 60, min(dev_end, n - 120))
-    val_end = max(dev_end + 60, min(val_end, n - 60))
-    holdout_end = max(val_end + 60, min(holdout_end, n))
+    raw_dev = int((close_arr <= dev_end_ms).sum())
+    raw_val = int((close_arr <= val_end_ms).sum())
+    raw_hold = int((close_arr <= holdout_end_ms).sum())
+    if manifest and "holdout_end_ms" in manifest:
+        # AUD01-07 Fix: Fail closed if missing pre-lock rows would force holdout past locked holdout_end_ms!
+        if raw_dev < warmup + 60 or raw_val < raw_dev + 60 or raw_hold < raw_val + 60:
+            raise ValueError(
+                f"Incomplete locked dataset coverage (fail-closed): dev={raw_dev}, val={raw_val}, holdout={raw_hold} "
+                f"cannot satisfy minimum slice sizes without crossing locked holdout_end_ms={holdout_end_ms}."
+            )
+        dev_end, val_end, holdout_end = raw_dev, raw_val, raw_hold
+    else:
+        dev_end = max(warmup + 60, min(raw_dev, n - 120))
+        val_end = max(dev_end + 60, min(raw_val, n - 60))
+        holdout_end = max(val_end + 60, min(raw_hold, n))
 
     return {
         "warmup": warmup, "dev_start": warmup, "dev_end": dev_end, "val_end": val_end, "holdout_end": holdout_end,
@@ -231,6 +271,9 @@ def run_autonomous_planner(
     frozen_candidates = []
     holdout_cache_hits = 0
 
+    # STAGE 3 & 4: Pre-register eligible slate BEFORE Holdout + Atomic Window-Level Release Lock (V452-01/02/03)
+    eligible_slate = []
+    ineligible_list = []
     for cand in val_candidates:
         is_dup = False
         if cand["stability"]["passed"] and cand["val"]["net_expectancy_r"] > 0:
@@ -245,60 +288,124 @@ def run_autonomous_planner(
             if not is_dup:
                 kept_for_holdout.append(cand)
 
-        # STAGE 4: Read-only Locked Holdout & Stress Audit (At-Most-Once Cached by Manifest + Rule!)
-        tm = cand["trade_management"]
-        fp_src = json.dumps({"f": cand["setup_family"], "s": cand["side"], "r": cand["regime"], "tm": tm}, sort_keys=True)
-        hkey = f"holdout_cache:{exchange}:{symbol}:{timeframe}:{splits['holdout_end_ms']}:{hashlib.sha256(fp_src.encode()).hexdigest()[:16]}"
-        cached_h = db.get_state(hkey) if db is not None else None
-        if cached_h and "holdout" in cached_h and "stress" in cached_h:
-            m_hold, m_stress = cached_h["holdout"], cached_h["stress"]
-            holdout_cache_hits += 1
-        else:
-            m_hold = replay_entries(
-                ind_df, cand["eligible"], exchange, cand["side"],
-                entry_mode=tm["entry_mode"], retest_atr=tm["retest_atr"], entry_expiry_bars=tm["entry_expiry_bars"],
-                sl_mode=tm["sl_mode"], sl_atr=tm["sl_atr"], t1_r=tm["t1_r"], t2_r=tm["t2_r"],
-                t1_partial_pct=tm["t1_partial_pct"], trail_mode=tm["trail_mode"],
-                max_hold_bars=tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map, pullback_tol_usd=tm.get("pullback_tol_usd", 0.0), t3_r=tm.get("t3_r"), t2_partial_pct=tm.get("t2_partial_pct", 1.0),
-                stress_test=False, start_idx=val_end, end_idx=holdout_end,
-            )
-            m_stress = replay_entries(
-                ind_df, cand["eligible"], exchange, cand["side"],
-                entry_mode=tm["entry_mode"], retest_atr=tm["retest_atr"], entry_expiry_bars=tm["entry_expiry_bars"],
-                sl_mode=tm["sl_mode"], sl_atr=tm["sl_atr"], t1_r=tm["t1_r"], t2_r=tm["t2_r"],
-                t1_partial_pct=tm["t1_partial_pct"], trail_mode=tm["trail_mode"],
-                max_hold_bars=tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map, pullback_tol_usd=tm.get("pullback_tol_usd", 0.0), t3_r=tm.get("t3_r"), t2_partial_pct=tm.get("t2_partial_pct", 1.0),
-                stress_test=True, start_idx=val_end, end_idx=holdout_end,
-            )
-            if db is not None:
-                db.set_state(hkey, {"holdout": m_hold, "stress": m_stress})
-
         if is_dup:
-            status, reason = "REJECTED", cand["overlap_reason"]
+            ineligible_list.append((cand, "REJECTED", cand["overlap_reason"]))
         elif not cand["stability"]["passed"]:
-            status, reason = "REJECTED", f"Failed Neighbor Stability ({cand['stability']['positive_neighbors']} positive)."
-        elif cand["val"]["filled_trades"] < 6 or m_hold["filled_trades"] < 6:
-            status, reason = "NEEDS MORE DATA", f"Low sample size (VAL={cand['val']['filled_trades']}, Holdout={m_hold['filled_trades']})."
-        elif cand["val"]["net_expectancy_r"] <= 0 or m_hold["net_expectancy_r"] <= 0:
-            status, reason = "REJECTED", f"Negative expectancy after Freeze (VAL={cand['val']['net_expectancy_r']}R, Holdout={m_hold['net_expectancy_r']}R)."
-        elif m_stress["net_expectancy_r"] <= 0:
-            status, reason = "REJECTED", f"Failed Holdout Stress Test ({m_stress['net_expectancy_r']}R)."
+            ineligible_list.append((cand, "REJECTED", f"Failed Neighbor Stability ({cand['stability']['positive_neighbors']} positive)."))
+        elif cand["val"]["filled_trades"] < 6:
+            ineligible_list.append((cand, "NEEDS MORE DATA", f"Low VAL sample size (VAL={cand['val']['filled_trades']})."))
+        elif cand["val"]["net_expectancy_r"] <= 0:
+            ineligible_list.append((cand, "REJECTED", f"Negative VAL expectancy ({cand['val']['net_expectancy_r']}R)."))
         else:
-            status, reason = "FORWARD TESTING", "Passed DEV, Stability, Frozen VAL, Locked Holdout & Stress Test."
+            tm = cand["trade_management"]
+            fp_src = json.dumps({"f": cand["setup_family"], "s": cand["side"], "r": cand["regime"], "tm": tm}, sort_keys=True)
+            cand["_rule_h"] = hashlib.sha256(fp_src.encode()).hexdigest()[:16]
+            eligible_slate.append(cand)
 
-        split_ev = {"dev": cand["dev"], "val": cand["val"], "holdout": m_hold, "stability": cand["stability"], "split_manifest_ms": {"dev_end_ms": splits["dev_end_ms"], "val_end_ms": splits["val_end_ms"], "holdout_end_ms": splits["holdout_end_ms"]}}
-        rule_card = build_versioned_rule_card(
-            cand["exp_id"], "v4.1.0", exchange, symbol, timeframe, cand["setup_family"], cand["side"],
-            {**tm, "metrics": m_hold}, m_stress, status, reason, regime=cand["regime"], split_evidence=split_ev,
-        )
+    empty_m = {"filled_trades": 0, "net_r": 0.0, "net_expectancy_r": 0.0, "profit_factor": 0.0, "expectancy_ci95_r": [0.0, 0.0]}
+
+    # Record ineligible candidates WITHOUT touching Holdout!
+    for cand, status, reason in ineligible_list:
+        tm = cand["trade_management"]
+        split_ev = {"dev": cand["dev"], "val": cand["val"], "holdout": empty_m, "stability": cand["stability"], "split_manifest_ms": {"dev_end_ms": splits["dev_end_ms"], "val_end_ms": splits["val_end_ms"], "holdout_end_ms": splits["holdout_end_ms"]}}
+        rule_card = build_versioned_rule_card(cand["exp_id"], ENGINE_VERSION, exchange, symbol, timeframe, cand["setup_family"], cand["side"], {**tm, "metrics": empty_m}, empty_m, status, reason, regime=cand["regime"], split_evidence=split_ev)
         if db is not None:
             db.record_research_memory(exchange, symbol, timeframe, cand["setup_family"], cand["side"], cand["regime"], status, reason, cand["dev"]["profit_factor"], cand["val"]["profit_factor"])
-        frozen_candidates.append({
-            "exp_id": cand["exp_id"], "setup_family": cand["setup_family"], "side": cand["side"], "regime": cand["regime"],
-            "trade_management": tm, "evidence_status": status, "reason": reason,
-            "dev": cand["dev"], "val": cand["val"], "holdout": m_hold, "holdout_stress": m_stress,
-            "stability": cand["stability"], "rule_card": rule_card,
-        })
+        frozen_candidates.append({"exp_id": cand["exp_id"], "setup_family": cand["setup_family"], "side": cand["side"], "regime": cand["regime"], "trade_management": tm, "evidence_status": status, "reason": reason, "dev": cand["dev"], "val": cand["val"], "holdout": empty_m, "holdout_stress": empty_m, "stability": cand["stability"], "rule_card": rule_card})
+
+    # Window-level Atomic Holdout Release for the pre-registered eligible slate ONLY
+    if eligible_slate:
+        lineage_sha = _compute_full_lineage_hash(ind_df, holdout_end, splits["holdout_end_ms"], df_5m, funding_map, ENGINE_VERSION)
+        win_key = f"holdout_window_release:{exchange}:{symbol}:{timeframe}:{splits['holdout_end_ms']}"
+        legacy_consumed = db.has_legacy_holdout_cache(exchange, symbol, timeframe, splits["holdout_end_ms"]) if db is not None else False
+        existing_win = db.get_state(win_key) if db is not None else None
+
+        can_execute_holdout = False
+        window_block_reason = None
+        sealed_results_map: Dict[str, Any] = {}
+
+        if existing_win is not None:
+            if existing_win.get("status") == "IN_PROGRESS":
+                window_block_reason = "Holdout release already IN_PROGRESS by another worker."
+            elif existing_win.get("lineage_sha") == lineage_sha:
+                sealed_results_map = existing_win.get("results_by_rule", {})
+            else:
+                window_block_reason = "Locked Holdout window already released under prior lineage; changed engine/funding/OHLCV requires fresh unseen period."
+        elif legacy_consumed:
+            # V452-01 Fix: Fail-closed migration when legacy holdout_cache:* exists for this window!
+            window_block_reason = "Legacy Holdout window already consumed in prior version; requires fresh unseen period."
+        elif db is not None:
+            # V452-02 Fix: Atomically claim one-time release BEFORE executing any Holdout replay!
+            won = db.claim_state_once(win_key, {"status": "IN_PROGRESS", "lineage_sha": lineage_sha, "engine_version": ENGINE_VERSION, "slate_rules": sorted(c["_rule_h"] for c in eligible_slate)})
+            if won:
+                can_execute_holdout = True
+            else:
+                existing_win = db.get_state(win_key) or {}
+                if existing_win.get("status") == "RELEASED" and existing_win.get("lineage_sha") == lineage_sha:
+                    sealed_results_map = existing_win.get("results_by_rule", {})
+                else:
+                    window_block_reason = "Concurrent worker already claimed Holdout release."
+        else:
+            can_execute_holdout = True
+
+        new_sealed_map: Dict[str, Any] = {}
+        for cand in eligible_slate:
+            tm = cand["trade_management"]
+            rh = cand["_rule_h"]
+            if can_execute_holdout:
+                m_hold = replay_entries(
+                    ind_df, cand["eligible"], exchange, cand["side"],
+                    entry_mode=tm["entry_mode"], retest_atr=tm["retest_atr"], entry_expiry_bars=tm["entry_expiry_bars"],
+                    sl_mode=tm["sl_mode"], sl_atr=tm["sl_atr"], t1_r=tm["t1_r"], t2_r=tm["t2_r"],
+                    t1_partial_pct=tm["t1_partial_pct"], trail_mode=tm["trail_mode"],
+                    max_hold_bars=tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map,
+                    pullback_tol_usd=tm.get("pullback_tol_usd", 0.0), t3_r=tm.get("t3_r"), t2_partial_pct=tm.get("t2_partial_pct", 1.0),
+                    stress_test=False, start_idx=val_end, end_idx=holdout_end,
+                )
+                m_stress = replay_entries(
+                    ind_df, cand["eligible"], exchange, cand["side"],
+                    entry_mode=tm["entry_mode"], retest_atr=tm["retest_atr"], entry_expiry_bars=tm["entry_expiry_bars"],
+                    sl_mode=tm["sl_mode"], sl_atr=tm["sl_atr"], t1_r=tm["t1_r"], t2_r=tm["t2_r"],
+                    t1_partial_pct=tm["t1_partial_pct"], trail_mode=tm["trail_mode"],
+                    max_hold_bars=tm["max_hold_bars"], df_5m=df_5m, funding_map=funding_map,
+                    pullback_tol_usd=tm.get("pullback_tol_usd", 0.0), t3_r=tm.get("t3_r"), t2_partial_pct=tm.get("t2_partial_pct", 1.0),
+                    stress_test=True, start_idx=val_end, end_idx=holdout_end,
+                )
+                new_sealed_map[rh] = {"holdout": m_hold, "stress": m_stress}
+                if m_hold["filled_trades"] < 6:
+                    status, reason = "NEEDS MORE DATA", f"Low Holdout sample size (Holdout={m_hold['filled_trades']})."
+                elif m_hold["net_expectancy_r"] <= 0:
+                    status, reason = "REJECTED", f"Negative Holdout expectancy ({m_hold['net_expectancy_r']}R)."
+                elif m_stress["net_expectancy_r"] <= 0:
+                    status, reason = "REJECTED", f"Failed Holdout Stress Test ({m_stress['net_expectancy_r']}R)."
+                else:
+                    status, reason = "FORWARD TESTING", "Passed DEV, Stability, Frozen VAL, Locked Holdout & Stress Test."
+            elif window_block_reason is None and rh in sealed_results_map:
+                m_hold = sealed_results_map[rh]["holdout"]
+                m_stress = sealed_results_map[rh]["stress"]
+                holdout_cache_hits += 1
+                if m_hold["filled_trades"] < 6:
+                    status, reason = "NEEDS MORE DATA", f"Low Holdout sample size (Holdout={m_hold['filled_trades']})."
+                elif m_hold["net_expectancy_r"] <= 0:
+                    status, reason = "REJECTED", f"Negative Holdout expectancy ({m_hold['net_expectancy_r']}R)."
+                elif m_stress["net_expectancy_r"] <= 0:
+                    status, reason = "REJECTED", f"Failed Holdout Stress Test ({m_stress['net_expectancy_r']}R)."
+                else:
+                    status, reason = "FORWARD TESTING", "Passed DEV, Stability, Frozen VAL, Locked Holdout & Stress Test."
+            else:
+                # V452-03 Fix: Rule not in pre-registered sealed slate OR window already consumed -> fail-closed!
+                m_hold, m_stress = empty_m, empty_m
+                status = "NEEDS MORE DATA"
+                reason = window_block_reason or "Rule was not part of the pre-registered sealed Holdout slate; requires fresh unseen period."
+
+            split_ev = {"dev": cand["dev"], "val": cand["val"], "holdout": m_hold, "stability": cand["stability"], "split_manifest_ms": {"dev_end_ms": splits["dev_end_ms"], "val_end_ms": splits["val_end_ms"], "holdout_end_ms": splits["holdout_end_ms"]}}
+            rule_card = build_versioned_rule_card(cand["exp_id"], ENGINE_VERSION, exchange, symbol, timeframe, cand["setup_family"], cand["side"], {**tm, "metrics": m_hold}, m_stress, status, reason, regime=cand["regime"], split_evidence=split_ev)
+            if db is not None:
+                db.record_research_memory(exchange, symbol, timeframe, cand["setup_family"], cand["side"], cand["regime"], status, reason, cand["dev"]["profit_factor"], cand["val"]["profit_factor"])
+            frozen_candidates.append({"exp_id": cand["exp_id"], "setup_family": cand["setup_family"], "side": cand["side"], "regime": cand["regime"], "trade_management": tm, "evidence_status": status, "reason": reason, "dev": cand["dev"], "val": cand["val"], "holdout": m_hold, "holdout_stress": m_stress, "stability": cand["stability"], "rule_card": rule_card})
+
+        if can_execute_holdout and db is not None:
+            db.set_state(win_key, {"status": "RELEASED", "lineage_sha": lineage_sha, "engine_version": ENGINE_VERSION, "results_by_rule": new_sealed_map})
 
     promoted = [c for c in frozen_candidates if c["evidence_status"] == "FORWARD TESTING"]
     run_id = f"PLAN-{uuid.uuid4().hex[:8].upper()}"

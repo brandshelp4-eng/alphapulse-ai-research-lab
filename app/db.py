@@ -177,6 +177,9 @@ class LabDatabase:
             cur = conn.cursor()
             for s in stmts:
                 cur.execute(s)
+            # AUD01-08 Fix: Commit initial table creation BEFORE additive ALTER migrations
+            # so an already-present column error on blank PostgreSQL can NEVER roll back CREATE TABLE!
+            conn.commit()
             # Safe additive migrations for existing Supabase / SQLite databases
             for col_sql in [
                 f"ALTER TABLE paper_trials ADD COLUMN rule_fingerprint TEXT",
@@ -205,6 +208,45 @@ class LabDatabase:
         try:
             conn.cursor().execute(sql, (key, json.dumps(value), utc_now_iso()))
             conn.commit()
+        finally:
+            conn.close()
+
+
+    def claim_state_once(self, key: str, value: Any) -> bool:
+        """
+        V452-02 Fix: Atomically claims a one-time state key using INSERT ... ON CONFLICT DO NOTHING.
+        Returns True ONLY for the single worker that wins the atomic DB insert (SQLite & PostgreSQL).
+        """
+        sql = self._q(
+            """
+            INSERT INTO lab_state (state_key, state_value, updated_at_utc)
+            VALUES (?, ?, ?)
+            ON CONFLICT(state_key) DO NOTHING
+            """
+        )
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(sql, (key, json.dumps(value), utc_now_iso()))
+            won = cur.rowcount == 1
+            conn.commit()
+            return won
+        finally:
+            conn.close()
+
+    def has_legacy_holdout_cache(self, exchange: str, symbol: str, timeframe: str, holdout_end_ms: int) -> bool:
+        """V452-01 Fix: Detects any legacy holdout_cache:* or holdout_release:* row for this locked window."""
+        pat1 = f"holdout_cache:%:{exchange}:{symbol}:{timeframe}:{holdout_end_ms}:%"
+        pat2 = f"holdout_cache:{exchange}:{symbol}:{timeframe}:{holdout_end_ms}:%"
+        pat3 = f"holdout_release:{exchange}:{symbol}:{timeframe}:{holdout_end_ms}:%"
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                self._q("SELECT 1 FROM lab_state WHERE state_key LIKE ? OR state_key LIKE ? OR state_key LIKE ? LIMIT 1"),
+                (pat1, pat2, pat3),
+            )
+            return cur.fetchone() is not None
         finally:
             conn.close()
 
@@ -473,7 +515,9 @@ class LabDatabase:
                 t1_hit, bars_held, status, realized_r, opened_at_utc, closed_at_utc
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(trade_id) DO UPDATE SET
-                current_sl = EXCLUDED.current_sl, t1_hit = EXCLUDED.t1_hit,
+                entry_price = EXCLUDED.entry_price, initial_sl = EXCLUDED.initial_sl,
+                current_sl = EXCLUDED.current_sl, t1_price = EXCLUDED.t1_price,
+                t2_price = EXCLUDED.t2_price, t1_hit = EXCLUDED.t1_hit,
                 bars_held = EXCLUDED.bars_held, status = EXCLUDED.status,
                 realized_r = EXCLUDED.realized_r, closed_at_utc = EXCLUDED.closed_at_utc
             """

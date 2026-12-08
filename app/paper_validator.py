@@ -1,30 +1,34 @@
 """
-Phase 3C.1: Ongoing Live Forward Paper Validator (All Audit P0/P1 Fixes Applied).
-Fixes Verified:
+v4.5.0-audit-clean: Ongoing Live Forward Paper Validator (All AUD01-01..08 Findings Remediated).
+Verified Guarantees:
   1. Strict LIVE-only Forward Firewall: ONLY candles with source_mode == 'LIVE' AND
      close_time_utc > enrolled_at_ms AND close_time_utc > last_evaluated_close_ms can
-     open or step forward paper trades. BACKFILL candles can NEVER contaminate forward trials.
-  2. Exact Execution Parity with simulator.py:
-     - MOVE_TO_BE_AT_1R before T1
-     - Subsequent-bar TRAIL_1ATR_AFTER_T1 & TRAIL_SWING_AFTER_T1 ratcheting
-     - Gap-through Stop Loss fill at bar_open
-     - Exact Delta 18% GST on fee via compute_roundtrip_cost_pct()
-  3. Atomic Transaction + Deterministic Idempotent Trade IDs:
-     - trade_id = f"PT-{exp_id}-{bar_close_ms}"
-     - Trade + trial cursor + synced experiment commit together in ONE atomic db.commit_paper_step()
+     open or step forward paper trades.
+  2. Exact Execution Parity with simulator.py (NEXT_PARENT_BAR stop activation contract):
+     - Dynamic remaining-weight calculation at every event (AUD01-01 fixed)
+     - Native 5m sub-candle intrabar ordering via _resolve_intrabar_order() (AUD01-02 fixed)
+     - Exact T2/ATR/Swing trailing priority (ratchet only on non-target bars, AUD01-03 fixed)
+     - Pending limit/pullback fill price + rebased SL/T1/T2 persisted atomically (AUD01-05 fixed)
+     - Zero-size runner closes at CLOSED_T2 (never false CLOSED_T3) + T3 handoff fields (AUD01-06 fixed)
+     - Engine-versioned rule_fingerprint (AUD01-07 fixed)
 """
 
 import hashlib
 import json
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from app import ENGINE_VERSION
 from app.db import LabDatabase, utc_now_iso
 from app.importers import TF_MS
 from app.simulator import (
+    _get_valid_5m_children,
+    _resolve_intrabar_order,
+    _step_5m_events,
     compute_indicators,
+    compute_initial_sl_and_risk,
     compute_roundtrip_cost_pct,
     generate_eligible_signals,
 )
@@ -37,8 +41,44 @@ PAPER_PROMOTION_GATES = {
 }
 
 
+def _rem_weight(stage: int, t1_part: float, t2_part: float) -> float:
+    """Derives exact remaining position fraction from trade stage (0=init, 1=T1 hit, 2=T2 hit)."""
+    if stage <= 0:
+        return 1.0
+    rem_after_t1 = max(0.0, 1.0 - t1_part)
+    if stage == 1:
+        return rem_after_t1
+    leg2_w = min(rem_after_t1, t2_part)
+    return max(0.0, rem_after_t1 - leg2_w)
+
+
+def _build_state_details(active: Dict[str, Any], tm: Dict[str, Any], side: int, risk: float) -> Dict[str, Any]:
+    t1_part = float(tm["t1_partial_pct"])
+    t2_part = float(tm.get("t2_partial_pct", 1.0))
+    stage = int(active["t1_hit"])
+    rem_pct = round(_rem_weight(stage, t1_part, t2_part) * 100.0, 1)
+    t3_r_val = tm.get("t3_r")
+    details: Dict[str, Any] = {
+        "trade_id": active["trade_id"],
+        "entry": round(float(active["entry_price"]), 2),
+        "sl": round(float(active["current_sl"]), 2),
+        "t1": round(float(active["t1_price"]), 2),
+        "t2": round(float(active["t2_price"]), 2),
+        "t1_hit": stage >= 1,
+        "stage": stage,
+        "remaining_qty_pct": rem_pct,
+        "trail_rule": tm["post_t1_sl_rule"],
+        "stop_activation_timing": tm.get("stop_activation_timing", "NEXT_PARENT_BAR"),
+    }
+    if t3_r_val is not None:
+        details["t3"] = round(float(active["entry_price"]) + side * float(t3_r_val) * risk, 2)
+    return details
+
+
 def rule_fingerprint(card: Dict[str, Any]) -> str:
+    """Binds paper trial identity to venue, setup, trade management, and execution ENGINE_VERSION."""
     core = {
+        "engine_version": card.get("engine_version") or "LEGACY_UNVERSIONED",
         "venue": card.get("venue", {}),
         "setup": card.get("setup", {}),
         "trade_management": card.get("trade_management", {}),
@@ -61,13 +101,14 @@ def sync_enrolled_trials(db: LabDatabase) -> int:
             continue
 
         card = exp["rule_card"]
+        if card.get("engine_version") != ENGINE_VERSION:
+            continue
         fp = rule_fingerprint(card)
         if fp in existing_fps:
             continue
 
         venue = card.get("venue", {})
         df = db.get_candles_df(exp["exchange"], exp["symbol"], exp["timeframe"])
-        # Immutable enrollment boundary: max(latest stored candle close, current wall clock or latest close)
         latest_stored_ms = int(df["close_time_utc"].iloc[-1]) if not df.empty else int(time.time() * 1000)
 
         trial = {
@@ -137,6 +178,12 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
     for trial in trials:
         if trial["evidence_status"] == "PAUSED_DEGRADED":
             continue
+        card_ev = (trial.get("rule_card") or {}).get("engine_version")
+        if card_ev != ENGINE_VERSION:
+            trial["current_state"] = "NO TRADE"
+            trial["state_details"] = {"reason": f"Legacy engine_version ({card_ev or 'MISSING'}) archived; requires {ENGINE_VERSION}."}
+            db.commit_paper_step(trial, trades_to_save=[], sync_experiment=False)
+            continue
 
         df = db.get_candles_df(trial["exchange"], trial["symbol"], trial["timeframe"])
         if len(df) < 230:
@@ -185,6 +232,9 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
             continue
 
         ind_df = compute_indicators(df)
+        df_5m = db.get_candles_df(trial["exchange"], trial["symbol"], "5m") if trial["timeframe"] != "5m" else None
+        if df_5m is not None and df_5m.empty:
+            df_5m = None
         fdf = db.get_funding_df(trial["exchange"], trial["symbol"])
         funding_map = dict(zip(fdf["calc_time_utc"].astype(int), fdf["funding_rate"].astype(float))) if not fdf.empty else {}
 
@@ -194,6 +244,11 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
         side = 1 if side_str == "LONG" else -1
         is_maker = setup["entry_mode"] == "RETEST_LIMIT"
         cost_rt = compute_roundtrip_cost_pct(trial["exchange"], is_maker, stress_test=False)
+
+        t1_part = float(tm["t1_partial_pct"])
+        t2_part = float(tm.get("t2_partial_pct", 1.0))
+        t3_r_val = tm.get("t3_r")
+        rule_name = str(tm.get("post_t1_sl_rule", ""))
 
         eligible_set = set(generate_eligible_signals(ind_df, trial["setup_family"], side_str, regime=trial["regime"]))
         existing_trades = db.list_paper_trades(exp_id=trial["exp_id"], limit=500)
@@ -210,8 +265,23 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
             bar_atr = float(ind_df["atr14"].iloc[idx])
             bar_sw_l = float(ind_df["swing_low_10"].iloc[idx])
             bar_sw_h = float(ind_df["swing_high_10"].iloc[idx])
+            bar_open_ms = int(ind_df["open_time_utc"].iloc[idx])
             bar_close_ms = int(ind_df["close_time_utc"].iloc[idx])
+            bar_delay_v = ind_df["feed_delay_sec"].iloc[idx]
             last_processed_ms = bar_close_ms
+
+            # V452-04 Fix: Reject per-bar delayed candles (> max_delay) so recovery NEVER fills on a rejected delayed bar!
+            if bar_delay_v is not None and not np.isnan(float(bar_delay_v)) and float(bar_delay_v) > max_delay:
+                if active is not None and active["status"] == "PENDING_LIMIT":
+                    active["bars_held"] = int(active["bars_held"]) + 1
+                    if active["bars_held"] >= int(setup["entry_expiry_bars"]):
+                        active["status"] = "EXPIRED"
+                        active["closed_at_utc"] = utc_now_iso()
+                        modified_trades[active["trade_id"]] = dict(active)
+                        active = None
+                        trial["current_state"] = "EXPIRED"
+                        trial["state_details"] = {"message": "Pending entry expired during delayed feed."}
+                continue
 
             if active is not None:
                 risk = max(abs(float(active["entry_price"]) - float(active["initial_sl"])), 1e-6)
@@ -239,16 +309,26 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
                         fill_px = (min(bar_o, active["entry_price"]) if side == 1 else max(bar_o, active["entry_price"])) if touched else active["entry_price"]
 
                     if touched:
-                        active["entry_price"] = round(fill_px, 2)
+                        # V451-02 Fix: Read immutable pending inputs from durable lab_state (survives NO TRADE & restarts!)
+                        fill_px_r = round(fill_px, 4)
+                        durable_meta = db.get_state(f"pending_meta:{active['trade_id']}") or {}
+                        prev_sd = trial.get("state_details") or {}
+                        orig_risk = max(abs(float(active["entry_price"]) - float(active["initial_sl"])), 1e-6)
+                        sig_atr_saved = float(durable_meta.get("signal_atr", prev_sd.get("signal_atr", orig_risk / max(float(tm["initial_sl_atr"]), 1e-6))))
+                        sig_sw_saved = float(durable_meta.get("signal_swing", prev_sd.get("signal_swing", active["initial_sl"])))
+                        new_sl, new_risk = compute_initial_sl_and_risk(
+                            fill_px_r, side, tm["initial_sl_mode"], float(tm["initial_sl_atr"]), sig_atr_saved, sig_sw_saved
+                        )
+                        active["entry_price"] = round(fill_px_r, 4)
+                        active["initial_sl"] = round(new_sl, 4)
+                        active["current_sl"] = round(new_sl, 4)
+                        active["t1_price"] = round(fill_px_r + side * float(tm["t1_r"]) * new_risk, 4)
+                        active["t2_price"] = round(fill_px_r + side * float(tm["t2_r"]) * new_risk, 4)
                         active["status"] = "OPEN"
                         active["bars_held"] = 0
                         modified_trades[active["trade_id"]] = dict(active)
                         trial["current_state"] = "ENTRY TRIGGERED"
-                        trial["state_details"] = {
-                            "trade_id": active["trade_id"], "entry": active["entry_price"],
-                            "sl": round(active["current_sl"], 2), "t1": round(active["t1_price"], 2),
-                            "t2": round(active["t2_price"], 2), "trail_rule": tm["post_t1_sl_rule"],
-                        }
+                        trial["state_details"] = _build_state_details(active, tm, side, new_risk)
                     elif active["bars_held"] >= int(setup["entry_expiry_bars"]):
                         active["status"] = "EXPIRED"
                         active["closed_at_utc"] = utc_now_iso()
@@ -258,23 +338,62 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
                         trial["state_details"] = {"message": "Pending entry expired unfilled."}
                     continue
 
-                # Deduct verified 8h funding on matching settlement bar
-                if bar_close_ms in funding_map:
-                    t1_part = float(tm["t1_partial_pct"])
-                    rem_w = (1.0 - t1_part) if active["t1_hit"] else 1.0
-                    active["realized_r"] = round(float(active["realized_r"]) - (side * funding_map[bar_close_ms] * active["entry_price"] * rem_w) / risk, 5)
+                stage = int(active["t1_hit"])
+                t3_px_live = (float(active["entry_price"]) + side * float(t3_r_val) * risk) if t3_r_val is not None else None
 
-                # Gap-Through Stop Loss + Conservative SL-First Check (100% parity with simulator.py)
-                gapped_sl = (bar_o <= active["current_sl"]) if side == 1 else (bar_o >= active["current_sl"])
-                hit_sl = gapped_sl or ((bar_l <= active["current_sl"]) if side == 1 else (bar_h >= active["current_sl"]))
+                # Deduct verified 8h funding using dynamic remaining weight
+                if bar_close_ms in funding_map:
+                    w_f = _rem_weight(stage, t1_part, t2_part)
+                    active["realized_r"] = round(float(active["realized_r"]) - (side * funding_map[bar_close_ms] * float(active["entry_price"]) * w_f) / risk, 5)
+
+                # Determine active target & check SL/Target intrabar ordering (AUD01-02 parity with simulator.py)
+                active_target = (t3_px_live if (stage == 2 and t3_px_live is not None) else (float(active["t2_price"]) if stage == 1 else float(active["t1_price"])))
+                gapped_sl = (bar_o <= float(active["current_sl"])) if side == 1 else (bar_o >= float(active["current_sl"]))
+                hit_sl = gapped_sl or ((bar_l <= float(active["current_sl"])) if side == 1 else (bar_h >= float(active["current_sl"])))
+                hit_tg = False if gapped_sl else ((bar_h >= active_target) if side == 1 else (bar_l <= active_target))
+
+                if not gapped_sl and hit_sl and hit_tg:
+                    sub_5m = _get_valid_5m_children(bar_open_ms, bar_close_ms, df_5m)
+                    if sub_5m is None:
+                        hit_tg = False
+                    else:
+                        ev5 = _step_5m_events(
+                            side, float(active["entry_price"]), risk, float(active["current_sl"]),
+                            float(active["t1_price"]), float(active["t2_price"]), t3_px_live, stage,
+                            float(tm["t1_r"]), float(tm["t2_r"]), float(t3_r_val) if t3_r_val is not None else None,
+                            t1_part, t2_part, sub_5m,
+                        )
+                        active["realized_r"] = round(float(active["realized_r"]) + ev5["realized_delta"], 4)
+                        active["t1_hit"] = int(ev5["stage"])
+                        stage = int(ev5["stage"])
+                        if ev5["closed_reason"] is not None:
+                            cost_r = (cost_rt * float(active["entry_price"])) / risk
+                            active["realized_r"] = round(float(active["realized_r"]) - cost_r, 4)
+                            active["status"] = f"CLOSED_{ev5['closed_reason']}"
+                            active["closed_at_utc"] = utc_now_iso()
+                            modified_trades[active["trade_id"]] = dict(active)
+                            active = None
+                            trial["current_state"] = "WAIT"
+                            trial["state_details"] = {"message": f"Last paper trade closed ({ev5['closed_reason']}) via 5m sequence."}
+                            continue
+                        if ev5["t2_hit_now"] and t3_px_live is not None:
+                            active["current_sl"] = max(float(active["current_sl"]), float(active["t1_price"])) if side == 1 else min(float(active["current_sl"]), float(active["t1_price"]))
+                        elif ev5["t1_hit_now"]:
+                            if rule_name == "MOVE_TO_COST_BE_AT_T1":
+                                cost_be = round(float(active["entry_price"]) + side * (float(active["entry_price"]) * cost_rt), 4)
+                                active["current_sl"] = max(float(active["current_sl"]), cost_be) if side == 1 else min(float(active["current_sl"]), cost_be)
+                            elif rule_name in ("MOVE_TO_BE_AT_T1", "MOVE_TO_BE_AT_1R"):
+                                active["current_sl"] = max(float(active["current_sl"]), float(active["entry_price"])) if side == 1 else min(float(active["current_sl"]), float(active["entry_price"]))
+                        hit_sl = False
+                        hit_tg = False
+
                 if hit_sl:
-                    sl_fill = bar_o if gapped_sl else active["current_sl"]
-                    t1_part = float(tm["t1_partial_pct"])
-                    rem_w = (1.0 - t1_part) if active["t1_hit"] else 1.0
-                    rem_r = side * (sl_fill - active["entry_price"]) / risk
-                    cost_r = (cost_rt * active["entry_price"]) / risk
+                    sl_fill = bar_o if gapped_sl else float(active["current_sl"])
+                    rem_w = _rem_weight(stage, t1_part, t2_part)
+                    rem_r = side * (sl_fill - float(active["entry_price"])) / risk
+                    cost_r = (cost_rt * float(active["entry_price"])) / risk
                     active["realized_r"] = round(float(active["realized_r"]) + rem_w * rem_r - cost_r, 4)
-                    active["status"] = "CLOSED_SL_AFTER_T1" if active["t1_hit"] else "CLOSED_SL_BEFORE_T1"
+                    active["status"] = "CLOSED_SL_AFTER_T1" if stage >= 1 else "CLOSED_SL_BEFORE_T1"
                     active["closed_at_utc"] = utc_now_iso()
                     modified_trades[active["trade_id"]] = dict(active)
                     active = None
@@ -282,55 +401,110 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
                     trial["state_details"] = {"message": "Last paper trade closed on SL; monitoring next setup."}
                     continue
 
-                # Parity Fix #1: MOVE_TO_BE_AT_1R & SAFE_LOCK_50/60/70/80 before T1
-                rule_name = str(tm.get("post_t1_sl_rule", ""))
-                if rule_name == "MOVE_TO_BE_AT_1R" and not active["t1_hit"]:
-                    one_r_px = active["entry_price"] + side * risk
-                    hit_1r = (bar_h >= one_r_px) if side == 1 else (bar_l <= one_r_px)
-                    if hit_1r:
-                        active["current_sl"] = max(active["current_sl"], active["entry_price"]) if side == 1 else min(active["current_sl"], active["entry_price"])
-                elif rule_name.startswith("SAFE_LOCK_") and rule_name.split("_")[-1].isdigit() and not active["t1_hit"]:
-                    sl_pct = int(rule_name.split("_")[-1])
-                    trig_px = active["entry_price"] + side * abs(active["t1_price"] - active["entry_price"]) * (sl_pct / 100.0)
-                    hit_slock = (bar_h >= trig_px) if side == 1 else (bar_l <= trig_px)
-                    if hit_slock:
-                        lock_dist = min(max(active["entry_price"] * cost_rt, 0.10 * risk), 0.50 * abs(active["t1_price"] - active["entry_price"]))
-                        lock_px = round(active["entry_price"] + side * lock_dist, 4)
-                        active["current_sl"] = max(active["current_sl"], lock_px) if side == 1 else min(active["current_sl"], lock_px)
+                # Pre-T1 stop protection: MOVE_TO_BE_AT_1R & SAFE_LOCK_50/60/70/80
+                if stage == 0:
+                    if rule_name == "MOVE_TO_BE_AT_1R":
+                        one_r_px = float(active["entry_price"]) + side * risk
+                        if (bar_h >= one_r_px) if side == 1 else (bar_l <= one_r_px):
+                            active["current_sl"] = max(float(active["current_sl"]), float(active["entry_price"])) if side == 1 else min(float(active["current_sl"]), float(active["entry_price"]))
+                    elif rule_name.startswith("SAFE_LOCK_") and rule_name.split("_")[-1].isdigit():
+                        sl_pct = int(rule_name.split("_")[-1])
+                        trig_px = float(active["entry_price"]) + side * abs(float(active["t1_price"]) - float(active["entry_price"])) * (sl_pct / 100.0)
+                        if (bar_h >= trig_px) if side == 1 else (bar_l <= trig_px):
+                            lock_dist = min(max(float(active["entry_price"]) * cost_rt, 0.10 * risk), 0.50 * abs(float(active["t1_price"]) - float(active["entry_price"])))
+                            lock_px = round(float(active["entry_price"]) + side * lock_dist, 4)
+                            active["current_sl"] = max(float(active["current_sl"]), lock_px) if side == 1 else min(float(active["current_sl"]), lock_px)
 
-                # Check T1
-                if not active["t1_hit"]:
-                    hit_t1 = (bar_h >= active["t1_price"]) if side == 1 else (bar_l <= active["t1_price"])
-                    if hit_t1:
-                        active["t1_hit"] = 1
-                        active["realized_r"] = round(float(active["realized_r"]) + float(tm["t1_partial_pct"]) * float(tm["t1_r"]), 4)
-                        if tm["post_t1_sl_rule"] == "MOVE_TO_COST_BE_AT_T1":
-                            cost_be = round(active["entry_price"] + side * (active["entry_price"] * cost_rt), 4)
-                            active["current_sl"] = max(active["current_sl"], cost_be) if side == 1 else min(active["current_sl"], cost_be)
-                        elif tm["post_t1_sl_rule"] in ("MOVE_TO_BE_AT_T1", "MOVE_TO_BE_AT_1R"):
-                            active["current_sl"] = max(active["current_sl"], active["entry_price"]) if side == 1 else min(active["current_sl"], active["entry_price"])
-                        elif tm["post_t1_sl_rule"] == "TRAIL_1ATR_AFTER_T1":
-                            cand = (bar_c - bar_atr) if side == 1 else (bar_c + bar_atr)
-                            active["current_sl"] = max(active["current_sl"], active["entry_price"], cand) if side == 1 else min(active["current_sl"], active["entry_price"], cand)
-                        elif tm["post_t1_sl_rule"] == "TRAIL_SWING_AFTER_T1":
-                            cand = bar_sw_l if side == 1 else bar_sw_h
-                            active["current_sl"] = max(active["current_sl"], active["entry_price"], cand) if side == 1 else min(active["current_sl"], active["entry_price"], cand)
-                else:
-                    # Parity Fix #2: Ratchet trailing SL on every subsequent bar after T1
-                    if tm["post_t1_sl_rule"] == "TRAIL_1ATR_AFTER_T1":
+                # Target execution branches (exact parity with simulator.py — AUD01-03 & AUD01-06)
+                if hit_tg and stage == 0:
+                    active["t1_hit"] = 1
+                    stage = 1
+                    active["realized_r"] = round(float(active["realized_r"]) + t1_part * float(tm["t1_r"]), 4)
+                    if rule_name == "MOVE_TO_COST_BE_AT_T1":
+                        cost_be = round(float(active["entry_price"]) + side * (float(active["entry_price"]) * cost_rt), 4)
+                        active["current_sl"] = max(float(active["current_sl"]), cost_be) if side == 1 else min(float(active["current_sl"]), cost_be)
+                    elif rule_name in ("MOVE_TO_BE_AT_T1", "MOVE_TO_BE_AT_1R"):
+                        active["current_sl"] = max(float(active["current_sl"]), float(active["entry_price"])) if side == 1 else min(float(active["current_sl"]), float(active["entry_price"]))
+                    elif rule_name == "TRAIL_1ATR_AFTER_T1":
                         cand = (bar_c - bar_atr) if side == 1 else (bar_c + bar_atr)
-                        active["current_sl"] = max(active["current_sl"], cand) if side == 1 else min(active["current_sl"], cand)
-                    elif tm["post_t1_sl_rule"] == "TRAIL_SWING_AFTER_T1":
+                        active["current_sl"] = max(float(active["current_sl"]), float(active["entry_price"]), cand) if side == 1 else min(float(active["current_sl"]), float(active["entry_price"]), cand)
+                    elif rule_name == "TRAIL_SWING_AFTER_T1":
                         cand = bar_sw_l if side == 1 else bar_sw_h
-                        active["current_sl"] = max(active["current_sl"], cand) if side == 1 else min(active["current_sl"], cand)
+                        active["current_sl"] = max(float(active["current_sl"]), float(active["entry_price"]), cand) if side == 1 else min(float(active["current_sl"]), float(active["entry_price"]), cand)
 
-                # Check T2
-                if active["t1_hit"]:
-                    hit_t2 = (bar_h >= active["t2_price"]) if side == 1 else (bar_l <= active["t2_price"])
-                    if hit_t2:
-                        rem_w = 1.0 - float(tm["t1_partial_pct"])
-                        cost_r = (cost_rt * active["entry_price"]) / risk
-                        active["realized_r"] = round(float(active["realized_r"]) + rem_w * float(tm["t2_r"]) - cost_r, 4)
+                    hit_t2_same = (bar_h >= float(active["t2_price"])) if side == 1 else (bar_l <= float(active["t2_price"]))
+                    if hit_t2_same:
+                        rem_after_t1 = _rem_weight(1, t1_part, t2_part)
+                        if t3_px_live is not None and t2_part < 1.0:
+                            leg2_w = min(rem_after_t1, t2_part)
+                            rem_after_t2 = max(0.0, rem_after_t1 - leg2_w)
+                            active["realized_r"] = round(float(active["realized_r"]) + leg2_w * float(tm["t2_r"]), 4)
+                            if rem_after_t2 <= 1e-9:
+                                cost_r = (cost_rt * float(active["entry_price"])) / risk
+                                active["realized_r"] = round(float(active["realized_r"]) - cost_r, 4)
+                                active["status"] = "CLOSED_T2"
+                                active["closed_at_utc"] = utc_now_iso()
+                                modified_trades[active["trade_id"]] = dict(active)
+                                active = None
+                                trial["current_state"] = "WAIT"
+                                trial["state_details"] = {"message": "Last paper trade closed fully at T2."}
+                                continue
+                            active["t1_hit"] = 2
+                            stage = 2
+                            active["current_sl"] = max(float(active["current_sl"]), float(active["t1_price"])) if side == 1 else min(float(active["current_sl"]), float(active["t1_price"]))
+                            if (bar_h >= t3_px_live) if side == 1 else (bar_l <= t3_px_live):
+                                cost_r = (cost_rt * float(active["entry_price"])) / risk
+                                active["realized_r"] = round(float(active["realized_r"]) + rem_after_t2 * float(t3_r_val) - cost_r, 4)
+                                active["status"] = "CLOSED_T3"
+                                active["closed_at_utc"] = utc_now_iso()
+                                modified_trades[active["trade_id"]] = dict(active)
+                                active = None
+                                trial["current_state"] = "WAIT"
+                                trial["state_details"] = {"message": "Last paper trade hit T3 runner target!"}
+                                continue
+                        else:
+                            cost_r = (cost_rt * float(active["entry_price"])) / risk
+                            active["realized_r"] = round(float(active["realized_r"]) + rem_after_t1 * float(tm["t2_r"]) - cost_r, 4)
+                            active["status"] = "CLOSED_T2"
+                            active["closed_at_utc"] = utc_now_iso()
+                            modified_trades[active["trade_id"]] = dict(active)
+                            active = None
+                            trial["current_state"] = "WAIT"
+                            trial["state_details"] = {"message": "Last paper trade hit T2 target!"}
+                            continue
+
+                elif hit_tg and stage == 1:
+                    rem_after_t1 = _rem_weight(1, t1_part, t2_part)
+                    if t3_px_live is not None and t2_part < 1.0:
+                        leg2_w = min(rem_after_t1, t2_part)
+                        rem_after_t2 = max(0.0, rem_after_t1 - leg2_w)
+                        active["realized_r"] = round(float(active["realized_r"]) + leg2_w * float(tm["t2_r"]), 4)
+                        if rem_after_t2 <= 1e-9:
+                            cost_r = (cost_rt * float(active["entry_price"])) / risk
+                            active["realized_r"] = round(float(active["realized_r"]) - cost_r, 4)
+                            active["status"] = "CLOSED_T2"
+                            active["closed_at_utc"] = utc_now_iso()
+                            modified_trades[active["trade_id"]] = dict(active)
+                            active = None
+                            trial["current_state"] = "WAIT"
+                            trial["state_details"] = {"message": "Last paper trade closed fully at T2."}
+                            continue
+                        active["t1_hit"] = 2
+                        stage = 2
+                        active["current_sl"] = max(float(active["current_sl"]), float(active["t1_price"])) if side == 1 else min(float(active["current_sl"]), float(active["t1_price"]))
+                        if (bar_h >= t3_px_live) if side == 1 else (bar_l <= t3_px_live):
+                            cost_r = (cost_rt * float(active["entry_price"])) / risk
+                            active["realized_r"] = round(float(active["realized_r"]) + rem_after_t2 * float(t3_r_val) - cost_r, 4)
+                            active["status"] = "CLOSED_T3"
+                            active["closed_at_utc"] = utc_now_iso()
+                            modified_trades[active["trade_id"]] = dict(active)
+                            active = None
+                            trial["current_state"] = "WAIT"
+                            trial["state_details"] = {"message": "Last paper trade hit T3 runner target!"}
+                            continue
+                    else:
+                        cost_r = (cost_rt * float(active["entry_price"])) / risk
+                        active["realized_r"] = round(float(active["realized_r"]) + rem_after_t1 * float(tm["t2_r"]) - cost_r, 4)
                         active["status"] = "CLOSED_T2"
                         active["closed_at_utc"] = utc_now_iso()
                         modified_trades[active["trade_id"]] = dict(active)
@@ -339,10 +513,32 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
                         trial["state_details"] = {"message": "Last paper trade hit T2 target!"}
                         continue
 
+                elif hit_tg and stage == 2 and t3_px_live is not None:
+                    rem_after_t2 = _rem_weight(2, t1_part, t2_part)
+                    cost_r = (cost_rt * float(active["entry_price"])) / risk
+                    active["realized_r"] = round(float(active["realized_r"]) + rem_after_t2 * float(t3_r_val) - cost_r, 4)
+                    active["status"] = "CLOSED_T3"
+                    active["closed_at_utc"] = utc_now_iso()
+                    modified_trades[active["trade_id"]] = dict(active)
+                    active = None
+                    trial["current_state"] = "WAIT"
+                    trial["state_details"] = {"message": "Last paper trade hit T3 runner target!"}
+                    continue
+
+                elif stage >= 1:
+                    # AUD01-03 Fix: Ratchet ATR/Swing trailing SL ONLY on non-target-hit bars (exact simulator parity)
+                    if rule_name == "TRAIL_1ATR_AFTER_T1":
+                        cand = (bar_c - bar_atr) if side == 1 else (bar_c + bar_atr)
+                        active["current_sl"] = max(float(active["current_sl"]), cand) if side == 1 else min(float(active["current_sl"]), cand)
+                    elif rule_name == "TRAIL_SWING_AFTER_T1":
+                        cand = bar_sw_l if side == 1 else bar_sw_h
+                        active["current_sl"] = max(float(active["current_sl"]), cand) if side == 1 else min(float(active["current_sl"]), cand)
+
+                # Max-hold exit using LIVE dynamic remaining weight (AUD01-01 fixed!)
                 if active["bars_held"] >= int(tm["max_hold_bars"]):
-                    rem_w = (1.0 - float(tm["t1_partial_pct"])) if active["t1_hit"] else 1.0
-                    rem_r = side * (bar_c - active["entry_price"]) / risk
-                    cost_r = (cost_rt * active["entry_price"]) / risk
+                    rem_w = _rem_weight(int(active["t1_hit"]), t1_part, t2_part)
+                    rem_r = side * (bar_c - float(active["entry_price"])) / risk
+                    cost_r = (cost_rt * float(active["entry_price"])) / risk
                     active["realized_r"] = round(float(active["realized_r"]) + rem_w * rem_r - cost_r, 4)
                     active["status"] = "CLOSED_MAX_HOLD"
                     active["closed_at_utc"] = utc_now_iso()
@@ -353,15 +549,9 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
                 else:
                     modified_trades[active["trade_id"]] = dict(active)
                     trial["current_state"] = "ENTRY TRIGGERED"
-                    trial["state_details"] = {
-                        "trade_id": active["trade_id"], "entry": round(active["entry_price"], 2),
-                        "sl": round(active["current_sl"], 2), "t1": round(active["t1_price"], 2),
-                        "t2": round(active["t2_price"], 2), "t1_hit": bool(active["t1_hit"]),
-                        "trail_rule": tm["post_t1_sl_rule"],
-                    }
+                    trial["state_details"] = _build_state_details(active, tm, side, risk)
 
             elif idx in eligible_set and bar_atr > 0:
-                # Deterministic idempotent trade ID (immune to restart duplication)
                 det_tid = f"PT-{trial['exp_id']}-{bar_close_ms}"
                 if det_tid in trades_by_id:
                     continue
@@ -392,21 +582,23 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
                     "trade_id": det_tid, "exp_id": trial["exp_id"], "exchange": trial["exchange"],
                     "symbol": trial["symbol"], "timeframe": trial["timeframe"], "side": side_str,
                     "signal_close_ms": bar_close_ms, "entry_mode": setup["entry_mode"],
-                    "entry_price": round(entry_px, 2), "initial_sl": round(sl_px, 2),
-                    "current_sl": round(sl_px, 2), "t1_price": round(t1_px, 2),
-                    "t2_price": round(t2_px, 2), "t1_hit": 0, "bars_held": 0,
+                    "entry_price": round(entry_px, 4), "initial_sl": round(sl_px, 4),
+                    "current_sl": round(sl_px, 4), "t1_price": round(t1_px, 4),
+                    "t2_price": round(t2_px, 4), "t1_hit": 0, "bars_held": 0,
                     "status": tr_status, "realized_r": 0.0, "opened_at_utc": utc_now_iso(), "closed_at_utc": None,
                 }
                 trades_by_id[det_tid] = active
                 modified_trades[det_tid] = dict(active)
                 trial["current_state"] = state_label
-                trial["state_details"] = {
-                    "trade_id": det_tid, "entry": active["entry_price"],
-                    "sl": active["current_sl"], "t1": active["t1_price"],
-                    "t2": active["t2_price"], "trail_rule": tm["post_t1_sl_rule"],
-                }
+                sd_open = _build_state_details(active, tm, side, risk)
+                if tr_status == "PENDING_LIMIT":
+                    sig_sw_val = float(bar_sw_l if side == 1 else bar_sw_h)
+                    sig_atr_val = float(bar_atr)
+                    sd_open["signal_swing"] = sig_sw_val
+                    sd_open["signal_atr"] = sig_atr_val
+                    db.set_state(f"pending_meta:{det_tid}", {"signal_swing": sig_sw_val, "signal_atr": sig_atr_val, "intended_entry": round(entry_px, 4)})
+                trial["state_details"] = sd_open
 
-        # Recompute metrics from merged in-memory trades and commit ATOMICALLY
         pm = _compute_paper_metrics(list(trades_by_id.values()))
         trial["paper_metrics"] = pm
         trial["last_evaluated_close_ms"] = last_processed_ms
@@ -420,7 +612,6 @@ def evaluate_all_trials(db: LabDatabase, check_wall_clock_staleness: bool = True
                 trial["evidence_status"] = "PAUSED_DEGRADED"
                 trial["rule_card"]["evidence"]["status"] = "PAUSED_DEGRADED"
 
-        # Single Atomic Transaction: trades + trial cursor + synced experiments row
         db.commit_paper_step(trial, list(modified_trades.values()), sync_experiment=True)
         updated_count += 1
 
