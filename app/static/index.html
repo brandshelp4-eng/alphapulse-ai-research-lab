@@ -333,7 +333,65 @@ async function runPollNow() {
   btn.disabled = true; msg.textContent = 'Polling Binance & Delta live...';
   try {
     await fetch('/api/live/poll-now', { method:'POST' });
-    await 
+    await refreshStatus();
+    msg.textContent = 'Live poll complete!';
+  } catch (e) { msg.textContent = 'Poll error: ' + e; }
+  btn.disabled = false;
+}
+
+async function runHealGaps() {
+  const btn = document.getElementById('btnHealGaps'); const msg = document.getElementById('quickMsg');
+  btn.disabled = true; msg.textContent = 'Healing recent gaps via REST...';
+  try {
+    const r = await fetch('/api/autopilot/heal-gaps', { method:'POST' });
+    const d = await r.json();
+    await refreshStatus();
+    msg.textContent = d.note || `Gap recovery done (${d.healed_count || 0} series checked).`;
+  } catch (e) { msg.textContent = 'Heal error: ' + e; }
+  btn.disabled = false;
+}
+
+async function runPaperEval() {
+  const btn = document.getElementById('btnPaper'); btn.disabled = true;
+  await fetch('/api/paper/evaluate-now', { method:'POST' });
+  await refreshStatus(); btn.disabled = false;
+}
+
+async function runImport() {
+  const btn = document.getElementById('btnImport'); const log = document.getElementById('impLog');
+  btn.disabled = true; log.textContent = 'Importing historical candles...';
+  try {
+    const r = await fetch('/api/import/historical', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ exchange: document.getElementById('impExchange').value, timeframe: document.getElementById('impTf').value, start_date: document.getElementById('impStart').value, days_back: 180, include_funding: true }) });
+    log.textContent = JSON.stringify(await r.json(), null, 2); await refreshStatus();
+  } catch (err) { log.textContent = 'Error: ' + err; }
+  btn.disabled = false;
+}
+
+async function runPlanner() {
+  const btn = document.getElementById('btnPlanner'); const sum = document.getElementById('planSummary');
+  btn.disabled = true; sum.textContent = 'Running 2-Round Autonomous Planner...';
+  try {
+    const r = await fetch('/api/planner/run', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ exchange: document.getElementById('planExchange').value, timeframe: document.getElementById('planTf').value }) });
+    const d = await r.json();
+    sum.textContent = r.ok ? `${d.report.run_id} COMPLETE!\nTested: ${d.report.total_hypotheses_tested} | Promoted: ${d.report.promoted_for_forward_paper} | Overlap: ${d.report.overlap_excluded_count}` : (d.detail || JSON.stringify(d));
+    await refreshStatus();
+  } catch (err) { sum.textContent = 'Error: ' + err; }
+  btn.disabled = false;
+}
+
+async function runSimulation() {
+  const btn = document.getElementById('btnSim'); const sum = document.getElementById('simSummary');
+  btn.disabled = true; sum.textContent = 'Running manual replay...';
+  try {
+    const r = await fetch('/api/simulate/controlled-replay', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ exchange: document.getElementById('simExchange').value, timeframe: document.getElementById('simTf').value, setup_family: document.getElementById('simFamily').value, side: document.getElementById('simSide').value, regime: document.getElementById('simRegime').value }) });
+    const d = await r.json();
+    sum.textContent = r.ok ? `${d.exp_id} | ${d.evidence_status}\n${d.status_reason}` : (d.detail || JSON.stringify(d));
+    await refreshStatus();
+  } catch (err) { sum.textContent = 'Error: ' + err; }
+  btn.disabled = false;
+}
+
+
 let _journalReportsCache = {};
 
 async function loadSavedJournalReports() {
@@ -421,64 +479,6 @@ async function runJournalStudio() {
 
 refreshStatus();
 loadSavedJournalReports();
-    msg.textContent = 'Live poll complete!';
-  } catch (e) { msg.textContent = 'Poll error: ' + e; }
-  btn.disabled = false;
-}
-
-async function runHealGaps() {
-  const btn = document.getElementById('btnHealGaps'); const msg = document.getElementById('quickMsg');
-  btn.disabled = true; msg.textContent = 'Healing recent gaps via REST...';
-  try {
-    const r = await fetch('/api/autopilot/heal-gaps', { method:'POST' });
-    const d = await r.json();
-    await refreshStatus();
-    msg.textContent = d.note || `Gap recovery done (${d.healed_count || 0} series checked).`;
-  } catch (e) { msg.textContent = 'Heal error: ' + e; }
-  btn.disabled = false;
-}
-
-async function runPaperEval() {
-  const btn = document.getElementById('btnPaper'); btn.disabled = true;
-  await fetch('/api/paper/evaluate-now', { method:'POST' });
-  await refreshStatus(); btn.disabled = false;
-}
-
-async function runImport() {
-  const btn = document.getElementById('btnImport'); const log = document.getElementById('impLog');
-  btn.disabled = true; log.textContent = 'Importing historical candles...';
-  try {
-    const r = await fetch('/api/import/historical', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ exchange: document.getElementById('impExchange').value, timeframe: document.getElementById('impTf').value, start_date: document.getElementById('impStart').value, days_back: 180, include_funding: true }) });
-    log.textContent = JSON.stringify(await r.json(), null, 2); await refreshStatus();
-  } catch (err) { log.textContent = 'Error: ' + err; }
-  btn.disabled = false;
-}
-
-async function runPlanner() {
-  const btn = document.getElementById('btnPlanner'); const sum = document.getElementById('planSummary');
-  btn.disabled = true; sum.textContent = 'Running 2-Round Autonomous Planner...';
-  try {
-    const r = await fetch('/api/planner/run', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ exchange: document.getElementById('planExchange').value, timeframe: document.getElementById('planTf').value }) });
-    const d = await r.json();
-    sum.textContent = r.ok ? `${d.report.run_id} COMPLETE!\nTested: ${d.report.total_hypotheses_tested} | Promoted: ${d.report.promoted_for_forward_paper} | Overlap: ${d.report.overlap_excluded_count}` : (d.detail || JSON.stringify(d));
-    await refreshStatus();
-  } catch (err) { sum.textContent = 'Error: ' + err; }
-  btn.disabled = false;
-}
-
-async function runSimulation() {
-  const btn = document.getElementById('btnSim'); const sum = document.getElementById('simSummary');
-  btn.disabled = true; sum.textContent = 'Running manual replay...';
-  try {
-    const r = await fetch('/api/simulate/controlled-replay', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ exchange: document.getElementById('simExchange').value, timeframe: document.getElementById('simTf').value, setup_family: document.getElementById('simFamily').value, side: document.getElementById('simSide').value, regime: document.getElementById('simRegime').value }) });
-    const d = await r.json();
-    sum.textContent = r.ok ? `${d.exp_id} | ${d.evidence_status}\n${d.status_reason}` : (d.detail || JSON.stringify(d));
-    await refreshStatus();
-  } catch (err) { sum.textContent = 'Error: ' + err; }
-  btn.disabled = false;
-}
-
-refreshStatus();
 setInterval(refreshStatus, 60000);
 </script>
 </body>
