@@ -202,6 +202,40 @@
     </div>
   </div>
 
+  <!-- Panel 6: Trade-Journal Multi-Factor Research Studio (4H / 2H / 1H ONLY) -->
+  <div class="card" id="journalStudioCard" style="margin-top:14px;border:1px solid #38bdf8;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <div>
+        <h2 style="margin:0;color:#38bdf8;">Trade-Journal Multi-Factor Research Studio <span style="font-size:12px;color:#94a3b8;">(4H / 2H / 1H Only • 15M Blocked)</span></h2>
+        <div style="font-size:12px;color:#94a3b8;margin-top:3px;">Upload AlphaPulse 360° CSV → 120-Combo Coordinated Lock/Trail Plateau Search + Setup Priority + IST Sessions + Daily Trend + Seasonality (Real Delta India Candles • DEV→VAL→Holdout)</div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn" style="background:#1e293b;color:#38bdf8;border:1px solid #38bdf8;" onclick="showJournalTf('4H')">4H Saved</button>
+        <button class="btn" style="background:#1e293b;color:#38bdf8;border:1px solid #38bdf8;" onclick="showJournalTf('2H')">2H Saved</button>
+        <button class="btn" style="background:#1e293b;color:#38bdf8;border:1px solid #38bdf8;" onclick="showJournalTf('1H')">1H Saved</button>
+      </div>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px;">
+      <input type="file" id="journalCsvFile" accept=".csv,text/csv" style="color:#e2e8f0;background:#0f172a;padding:6px;border-radius:6px;border:1px solid #334155;" />
+      <button class="btn" id="btnJournalRun" style="background:#0284c7;color:#fff;" onclick="runJournalStudio()">Run Multi-Factor Research</button>
+      <span id="journalStatus" style="font-size:12px;color:#fbbf24;"></span>
+    </div>
+    <div id="journalResultBox" style="margin-top:14px;display:none;">
+      <div id="journalHeadline" style="padding:10px;background:#0f172a;border-radius:8px;border:1px solid #1e293b;font-size:13px;line-height:1.6;"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;" id="journalExportLinks"></div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-top:12px;">
+        <div>
+          <h3 style="margin:6px 0;font-size:14px;color:#22c55e;">Setup Priority Board (DEV + OOS)</h3>
+          <div class="table-wrap"><table><thead><tr><th>Tier</th><th>Setup</th><th>N</th><th>DEV R</th><th>OOS R</th><th>Total USD</th></tr></thead><tbody id="journalSetupBody"></tbody></table></div>
+        </div>
+        <div>
+          <h3 style="margin:6px 0;font-size:14px;color:#38bdf8;">IST Sessions, Daily Trend & Quarters</h3>
+          <div class="table-wrap"><table><thead><tr><th>Factor</th><th>N</th><th>DEV R</th><th>OOS R</th><th>Total R</th><th>Verdict</th></tr></thead><tbody id="journalFactorBody"></tbody></table></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
 <script>
 async function refreshStatus() {
   const r = await fetch('/api/status');
@@ -299,7 +333,94 @@ async function runPollNow() {
   btn.disabled = true; msg.textContent = 'Polling Binance & Delta live...';
   try {
     await fetch('/api/live/poll-now', { method:'POST' });
-    await refreshStatus();
+    await 
+let _journalReportsCache = {};
+
+async function loadSavedJournalReports() {
+  try {
+    const r = await fetch('/api/journal/reports');
+    if (!r.ok) return;
+    const d = await r.json();
+    _journalReportsCache = d.reports || {};
+    for (const tf of ['4H', '2H', '1H']) {
+      if (_journalReportsCache[tf]) { renderJournalReport(_journalReportsCache[tf]); break; }
+    }
+  } catch (e) {}
+}
+
+function showJournalTf(tf) {
+  const st = document.getElementById('journalStatus');
+  if (_journalReportsCache[tf]) {
+    renderJournalReport(_journalReportsCache[tf]);
+    st.textContent = `Showing saved ${tf} report.`;
+  } else {
+    st.textContent = `No saved ${tf} report yet. Upload a ${tf} CSV above.`;
+  }
+}
+
+function renderJournalReport(rep) {
+  const box = document.getElementById('journalResultBox');
+  box.style.display = 'block';
+  const b0 = rep.baseline || {};
+  const w = rep.top_winner || {};
+  const pr = rep.top_partial_runner || {};
+  const dv = rep.data_verification || {};
+  document.getElementById('journalHeadline').innerHTML = `
+    <div><strong style="color:#38bdf8;">${rep.timeframe} Research Complete</strong> (${rep.total_trades} trades | Delta Exact Match: <strong>${dv.matched_trades}/${dv.total_trades}</strong>, median diff <strong>$${dv.median_entry_diff_usd}</strong> | ${rep.elapsed_sec}s)</div>
+    <div>• <strong>Baseline (Old Lock):</strong> ${b0.all?.net_r >= 0 ? '+' : ''}${b0.all?.net_r}R ($${Number(b0.all?.net_usd||0).toLocaleString()}, PF ${b0.all?.pf}, WR ${b0.all?.wr}%) | Stress: ${b0.stress_all?.net_r}R</div>
+    <div style="color:#4ade80;">• <strong>Top Plateau Winner (${w.name}, Neighbors ${w.neighbors}):</strong> DEV ${w.dev_r>=0?'+':''}${w.dev_r}R | VAL ${w.val_r>=0?'+':''}${w.val_r}R | HO ${w.ho_r>=0?'+':''}${w.ho_r}R → <strong>ALL ${w.all_r>=0?'+':''}${w.all_r}R ($${Number(w.all_usd||0).toLocaleString()}, PF ${w.pf}, WR ${w.wr}%, DD ${w.dd_r}R)</strong> | Stress: ${w.stress?.stress_all?.net_r}R</div>
+    <div style="color:#facc15;">• <strong>Best Partial-Book Runner (${pr.name}):</strong> ${pr.all_r>=0?'+':''}${pr.all_r}R ($${Number(pr.all_usd||0).toLocaleString()}, WR ${pr.wr}%)</div>
+  `;
+  const tf = rep.timeframe;
+  document.getElementById('journalExportLinks').innerHTML = `
+    <a class="btn" style="text-decoration:none;background:#0f766e;color:#fff;" href="/api/journal/export/${tf}?fmt=md" target="_blank">Download Action Plan (.md)</a>
+    <a class="btn" style="text-decoration:none;background:#1d4ed8;color:#fff;" href="/api/journal/export/${tf}?fmt=csv" target="_blank">Download 120-Combo Grid (.csv)</a>
+    <a class="btn" style="text-decoration:none;background:#334155;color:#fff;" href="/api/journal/export/${tf}?fmt=json" target="_blank">Download Full JSON</a>
+  `;
+  const sb = document.getElementById('journalSetupBody');
+  sb.innerHTML = (rep.setup_priority_board || []).map(s => {
+    const col = s.tier === 'TOP_PRIORITY' ? '#22c55e' : (s.tier === 'DO_NOT_TOUCH' ? '#ef4444' : '#facc15');
+    return `<tr><td style="color:${col};font-weight:700;">${s.tier}</td><td>${s.pattern}</td><td>${s.trades}</td><td>${s.dev_r>=0?'+':''}${s.dev_r}</td><td>${s.oos_r>=0?'+':''}${s.oos_r}</td><td>$${Number(s.total_usd).toLocaleString()}</td></tr>`;
+  }).join('');
+  const fb = document.getElementById('journalFactorBody');
+  const fRows = [];
+  (rep.ist_sessions || []).forEach(x => fRows.push(`<tr><td>${x.session}</td><td>${x.trades}</td><td>${x.dev_r>=0?'+':''}${x.dev_r}</td><td>${x.oos_r>=0?'+':''}${x.oos_r}</td><td>${x.total_r>=0?'+':''}${x.total_r}R</td><td><strong>${x.verdict}</strong></td></tr>`));
+  (rep.daily_trend_alignment || []).forEach(x => fRows.push(`<tr><td>${x.regime}</td><td>${x.trades}</td><td>${x.dev_r>=0?'+':''}${x.dev_r}</td><td>${x.oos_r>=0?'+':''}${x.oos_r}</td><td>${x.total_r>=0?'+':''}${x.total_r}R</td><td>TREND</td></tr>`));
+  (rep.quarters || []).forEach(x => fRows.push(`<tr><td>${x.quarter} (${x.consistency})</td><td>${x.trades}</td><td>—</td><td>—</td><td>${x.total_r>=0?'+':''}${x.total_r}R</td><td>SEASON</td></tr>`));
+  fb.innerHTML = fRows.join('');
+}
+
+async function runJournalStudio() {
+  const inp = document.getElementById('journalCsvFile');
+  const btn = document.getElementById('btnJournalRun');
+  const st = document.getElementById('journalStatus');
+  if (!inp.files || !inp.files.length) { st.textContent = 'Please select a 4H, 2H, or 1H CSV file first.'; return; }
+  const file = inp.files[0];
+  btn.disabled = true;
+  st.textContent = `Uploading ${file.name} & running 120-combo Delta India research (10–30s)...`;
+  try {
+    const csvText = await file.text();
+    const r = await fetch('/api/journal/research', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ csv_text: csvText, filename: file.name })
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      st.textContent = 'Blocked/Error: ' + (d.detail || JSON.stringify(d));
+    } else {
+      _journalReportsCache[d.timeframe] = d;
+      renderJournalReport(d);
+      st.textContent = `Done! ${d.timeframe} report saved (${d.elapsed_sec}s).`;
+    }
+  } catch (e) {
+    st.textContent = 'Request failed: ' + e;
+  }
+  btn.disabled = false;
+}
+
+refreshStatus();
+loadSavedJournalReports();
     msg.textContent = 'Live poll complete!';
   } catch (e) { msg.textContent = 'Poll error: ' + e; }
   btn.disabled = false;
