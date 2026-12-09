@@ -25,6 +25,12 @@ from app.paper_validator import evaluate_all_trials, sync_enrolled_trials
 from app.planner import run_autonomous_planner
 from app.scheduler import AutoPilotScheduler
 from app.simulator import run_controlled_replay_experiment
+from app.journal_research import (
+    ALLOWED_JOURNAL_TFS,
+    render_journal_grid_csv,
+    render_journal_markdown,
+    run_journal_research,
+)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -347,6 +353,51 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         if not exp:
             raise HTTPException(status_code=404, detail="Experiment not found")
         return JSONResponse(content=exp["rule_card"], headers={"Content-Disposition": f'attachment; filename="{exp_id}_rule_card.json"'})
+
+
+    class JournalResearchRequest(BaseModel):
+        csv_text: str
+        filename: str = "trades.csv"
+
+    @app.post("/api/journal/research")
+    def api_run_journal_research(req: JournalResearchRequest):
+        """Run 120-combo Lock/Partial/Trail + Multi-Factor research on an uploaded 4H/2H/1H CSV."""
+        try:
+            rep = run_journal_research(req.csv_text, filename=req.filename)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Journal research failed: {exc}")
+        tf = rep["timeframe"]
+        db.set_state(f"journal_report:{tf}", rep)
+        return rep
+
+    @app.get("/api/journal/reports")
+    def api_list_journal_reports():
+        """Return latest saved Trade-Journal Multi-Factor research reports for 4H, 2H, 1H."""
+        out = {}
+        for tf in ("4H", "2H", "1H"):
+            val = db.get_state(f"journal_report:{tf}")
+            if isinstance(val, dict):
+                out[tf] = val
+        return {"allowed_timeframes": ["4H", "2H", "1H"], "reports": out}
+
+    @app.get("/api/journal/export/{tf}")
+    def api_export_journal_report(tf: str, fmt: str = "json"):
+        tf_up = tf.strip().upper()
+        if tf_up not in ALLOWED_JOURNAL_TFS:
+            raise HTTPException(status_code=400, detail="Only 4H, 2H, and 1H are supported.")
+        rep = db.get_state(f"journal_report:{tf_up}")
+        if not isinstance(rep, dict):
+            raise HTTPException(status_code=404, detail=f"No saved journal research report for {tf_up} yet.")
+        fmt_low = fmt.strip().lower()
+        if fmt_low == "csv":
+            body = render_journal_grid_csv(rep)
+            return PlainTextResponse(content=body, media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Lock_Grid.csv"'})
+        if fmt_low == "md":
+            body = render_journal_markdown(rep)
+            return PlainTextResponse(content=body, media_type="text/markdown", headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Action_Plan.md"'})
+        return JSONResponse(content=rep, headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Journal_Research.json"'})
 
     return app
 
