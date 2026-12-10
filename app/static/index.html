@@ -174,7 +174,7 @@
     <div class="table-wrap">
       <table>
         <thead><tr><th>Exchange</th><th>Symbol</th><th>TF</th><th>Total (Backfill / Live)</th><th>Coverage (IST)</th><th>Gaps / Dupes</th><th>Status</th></tr></thead>
-        <tbody id="coverageBody"><tr><td colspan="7">Loading...</td></tr></tbody>
+        <tbody id="coverageBody"><tr><td colspan="8">Loading...</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -216,7 +216,8 @@
       </div>
     </div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px;">
-      <input type="file" id="journalCsvFile" accept=".csv,text/csv" style="color:#e2e8f0;background:#0f172a;padding:6px;border-radius:6px;border:1px solid #334155;" />
+      <input type="file" id="journalCsvFile" style="color:#e2e8f0;background:#0f172a;padding:6px;border-radius:6px;border:1px solid #334155;" />
+      <details style="width:100%;margin-top:4px;"><summary style="font-size:12px;color:#94a3b8;cursor:pointer;">Mobile/WebView Fallback: Paste CSV Text Directly</summary><textarea id="journalCsvPaste" rows="4" placeholder="Paste full 4H / 2H / 1H CSV text here if Choose File does not open..." style="width:100%;margin-top:6px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:8px;font-size:11px;"></textarea></details>
       <button class="btn" id="btnJournalRun" style="background:#0284c7;color:#fff;" onclick="runJournalStudio()">Run Multi-Factor Research</button>
       <span id="journalStatus" style="font-size:12px;color:#fbbf24;"></span>
     </div>
@@ -232,6 +233,54 @@
           <h3 style="margin:6px 0;font-size:14px;color:#38bdf8;">IST Sessions, Daily Trend & Quarters</h3>
           <div class="table-wrap"><table><thead><tr><th>Factor</th><th>N</th><th>DEV R</th><th>OOS R</th><th>Total R</th><th>Verdict</th></tr></thead><tbody id="journalFactorBody"></tbody></table></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" id="discoveryPanel" style="margin-top:18px;border:1px solid #0f766e;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+      <div>
+        <h2 style="margin:0;color:#2dd4bf;">3-Year Deep Alpha Discovery Engine (4H / 2H / 1H / 15M)</h2>
+        <div style="font-size:12px;color:#94a3b8;margin-top:4px;">3,840 Combos/TF (8 Setups × Long/Short × 5 Regime/Session Filters × 4 SL Formulas × 12 T1/T2/T3/Trail Exits) • Real 3-Year Delta India Candles • DEV→VAL→Holdout + 15m Intrabar + 3x Stress + Year-by-Year (2024/2025/2026)</div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="btn" onclick="showDiscoveryTf('4H')">4H Saved</button>
+        <button class="btn" onclick="showDiscoveryTf('2H')">2H Saved</button>
+        <button class="btn" onclick="showDiscoveryTf('1H')">1H Saved</button>
+        <button class="btn" onclick="showDiscoveryTf('15M')">15M Saved</button>
+      </div>
+    </div>
+    <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <button class="btn" style="background:#0f766e;color:#fff;" onclick="startDeepDiscovery('4H')">Run 4H (3,840)</button>
+      <button class="btn" style="background:#0369a1;color:#fff;" onclick="startDeepDiscovery('2H')">Run 2H (3,840)</button>
+      <button class="btn" style="background:#1d4ed8;color:#fff;" onclick="startDeepDiscovery('1H')">Run 1H (3,840)</button>
+      <button class="btn" style="background:#7c3aed;color:#fff;" onclick="startDeepDiscovery('15M')">Run 15M (3,840)</button>
+    </div>
+    <div id="discoveryProgressWrap" style="margin-top:10px;display:none;">
+      <div style="background:#1e293b;border-radius:6px;height:10px;overflow:hidden;">
+        <div id="discoveryProgressBar" style="background:#14b8a6;height:100%;width:0%;transition:width 0.3s;"></div>
+      </div>
+      <div id="discoveryStatus" style="font-size:12px;color:#fbbf24;margin-top:6px;"></div>
+    </div>
+    <div id="discoveryResultBox" style="margin-top:14px;display:none;">
+      <div id="discoveryHeadline" style="padding:10px;background:#0f172a;border-radius:8px;border:1px solid #1e293b;font-size:13px;line-height:1.6;"></div>
+      <div id="discoveryExportLinks" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;"></div>
+      <div class="table-wrap" style="margin-top:12px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Verdict</th>
+              <th>Setup &amp; Filter</th>
+              <th>SL &amp; T1/T2/T3/Trail Formula</th>
+              <th>DEV / VAL / HO</th>
+              <th>ALL R (USD)</th>
+              <th>Stress (HO)</th>
+              <th>First-Hit Order (15m)</th>
+              <th>Years (2024–26)</th>
+            </tr>
+          </thead>
+          <tbody id="discoveryBpBody"></tbody>
+        </table>
       </div>
     </div>
   </div>
@@ -452,16 +501,19 @@ async function runJournalStudio() {
   const inp = document.getElementById('journalCsvFile');
   const btn = document.getElementById('btnJournalRun');
   const st = document.getElementById('journalStatus');
-  if (!inp.files || !inp.files.length) { st.textContent = 'Please select a 4H, 2H, or 1H CSV file first.'; return; }
-  const file = inp.files[0];
+  const pasteEl = document.getElementById('journalCsvPaste');
+  const pasted = pasteEl ? pasteEl.value.trim() : '';
+  const hasFile = inp.files && inp.files.length > 0;
+  if (!hasFile && !pasted) { st.textContent = 'Please select a 4H, 2H, or 1H CSV file (or paste CSV text).'; return; }
+  const fname = hasFile ? inp.files[0].name : 'pasted_trades.csv';
   btn.disabled = true;
-  st.textContent = `Uploading ${file.name} & running 120-combo Delta India research (10–30s)...`;
+  st.textContent = `Uploading ${fname} & running 120-combo Delta India research (10–30s)...`;
   try {
-    const csvText = await file.text();
+    const csvText = hasFile ? await inp.files[0].text() : pasted;
     const r = await fetch('/api/journal/research', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ csv_text: csvText, filename: file.name })
+      body: JSON.stringify({ csv_text: csvText, filename: fname })
     });
     const d = await r.json();
     if (!r.ok) {
@@ -479,6 +531,114 @@ async function runJournalStudio() {
 
 refreshStatus();
 loadSavedJournalReports();
+
+let _discoveryCache = {};
+let _discoveryPollTimer = null;
+
+async function loadSavedDiscoveryReports() {
+  try {
+    const r = await fetch('/api/discovery/reports');
+    const d = await r.json();
+    _discoveryCache = d.reports || {};
+    const first = ['4H', '2H', '1H', '15M'].find(t => _discoveryCache[t]);
+    if (first) renderDiscoveryReport(_discoveryCache[first]);
+  } catch (e) {}
+}
+
+function showDiscoveryTf(tf) {
+  const wrap = document.getElementById('discoveryProgressWrap');
+  const st = document.getElementById('discoveryStatus');
+  if (_discoveryCache[tf]) {
+    renderDiscoveryReport(_discoveryCache[tf]);
+    if (wrap) wrap.style.display = 'block';
+    if (st) st.textContent = `Showing saved 3-year ${tf} discovery report.`;
+  } else {
+    if (wrap) wrap.style.display = 'block';
+    if (st) st.textContent = `No saved ${tf} discovery report yet. Tap "Run ${tf} (3,840)" above.`;
+  }
+}
+
+async function startDeepDiscovery(tf) {
+  const wrap = document.getElementById('discoveryProgressWrap');
+  const bar = document.getElementById('discoveryProgressBar');
+  const st = document.getElementById('discoveryStatus');
+  wrap.style.display = 'block';
+  bar.style.width = '5%';
+  st.textContent = `Starting 3-year 3,840-combo discovery for ${tf}...`;
+  try {
+    const r = await fetch('/api/discovery/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ timeframe: tf })
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      st.textContent = 'Notice: ' + (d.detail || JSON.stringify(d));
+      return;
+    }
+    if (_discoveryPollTimer) clearInterval(_discoveryPollTimer);
+    _discoveryPollTimer = setInterval(() => pollDiscoveryStatus(tf), 2500);
+  } catch (e) {
+    st.textContent = 'Start failed: ' + e;
+  }
+}
+
+async function pollDiscoveryStatus(tf) {
+  const bar = document.getElementById('discoveryProgressBar');
+  const st = document.getElementById('discoveryStatus');
+  try {
+    const r = await fetch(`/api/discovery/status/${tf}`);
+    const d = await r.json();
+    bar.style.width = `${d.pct || 0}%`;
+    st.textContent = `[${tf}] ${d.pct || 0}% • ${d.stage || ''} (${d.elapsed_sec || 0}s)`;
+    if (d.status === 'COMPLETED') {
+      clearInterval(_discoveryPollTimer);
+      _discoveryPollTimer = null;
+      await loadSavedDiscoveryReports();
+      if (_discoveryCache[tf]) renderDiscoveryReport(_discoveryCache[tf]);
+    } else if (d.status === 'FAILED') {
+      clearInterval(_discoveryPollTimer);
+      _discoveryPollTimer = null;
+    }
+  } catch (e) {}
+}
+
+function renderDiscoveryReport(rep) {
+  const box = document.getElementById('discoveryResultBox');
+  box.style.display = 'block';
+  const tf = rep.timeframe;
+  document.getElementById('discoveryHeadline').innerHTML = `
+    <div><strong style="color:#2dd4bf;">${tf} 3-Year Deep Discovery Complete</strong> (${rep.bars_analyzed} bars | ${rep.date_range} | ${rep.intrabar_mode} | ${rep.elapsed_sec}s)</div>
+    <div>• Tested: <strong>${Number(rep.total_combinations_tested).toLocaleString()}</strong> combinations | DEV+VAL Survivors: <strong>${rep.dev_val_survivors}</strong> | <strong style="color:${rep.approved_count>0?'#4ade80':'#f87171'};">Approved Blueprints: ${rep.approved_count}</strong></div>
+  `;
+  document.getElementById('discoveryExportLinks').innerHTML = `
+    <a class="btn" style="text-decoration:none;background:#0f766e;color:#fff;" href="/api/discovery/export/${tf}?fmt=md" target="_blank">Download Blueprint Plan (.md)</a>
+    <a class="btn" style="text-decoration:none;background:#1d4ed8;color:#fff;" href="/api/discovery/export/${tf}?fmt=csv" target="_blank">Download Top Blueprints (.csv)</a>
+    <a class="btn" style="text-decoration:none;background:#334155;color:#fff;" href="/api/discovery/export/${tf}?fmt=json" target="_blank">Download Full JSON</a>
+  `;
+  const tb = document.getElementById('discoveryBpBody');
+  const rows = (rep.top_blueprints || []).slice(0, 15);
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="7" style="color:#f87171;">No combinations passed the strict DEV + VAL + Holdout + 3x Stress firewall on this timeframe.</td></tr>';
+    return;
+  }
+  tb.innerHTML = rows.map(b => {
+    const col = b.verdict === 'APPROVED_BLUEPRINT' ? '#4ade80' : (b.verdict === 'WATCHLIST_ONLY' ? '#facc15' : '#f87171');
+    const yby = Object.entries(b.year_by_year_base || {}).sort().map(([y, m]) => `${y}: ${m.net_r>=0?'+':''}${m.net_r}R`).join(' | ');
+    return `<tr>
+      <td style="color:${col};font-weight:700;">${b.verdict}<div style="font-size:11px;color:#94a3b8;">Nbr ${b.neighbors} • Yrs ${b.positive_years}</div></td>
+      <td><strong>${b.setup}</strong> (${b.side})<div style="font-size:11px;color:#94a3b8;">${b.filter} • ${b.base_all.trades} tr (WR ${b.base_all.wr}%)</div></td>
+      <td style="font-size:12px;"><strong>SL:</strong> ${b.sl_formula_name}<br><strong>Exit:</strong> ${b.exit_formula_name}</td>
+      <td style="font-size:12px;">${b.base_dev.net_r>=0?'+':''}${b.base_dev.net_r} / ${b.base_val.net_r>=0?'+':''}${b.base_val.net_r} / ${b.base_ho.net_r>=0?'+':''}${b.base_ho.net_r}</td>
+      <td><strong style="color:${b.base_all.net_r>=0?'#4ade80':'#f87171'};">${b.base_all.net_r>=0?'+':''}${b.base_all.net_r}R</strong><div style="font-size:11px;">$${Number(b.base_all.net_usd).toLocaleString()} (PF ${b.base_all.pf})</div></td>
+      <td><strong style="color:${b.stress_all.net_r>=0?'#4ade80':'#f87171'};">${b.stress_all.net_r>=0?'+':''}${b.stress_all.net_r}R</strong><div style="font-size:11px;">HO ${b.stress_ho.net_r>=0?'+':''}${b.stress_ho.net_r}R</div></td>
+      <td style="font-size:11px;">SL1st: <strong>${b.hit_order_audit?.first_hit_sl_pct ?? 0}%</strong> | T1: <strong>${b.hit_order_audit?.first_hit_t1_pct ?? 0}%</strong><br>SafeLock: ${b.hit_order_audit?.exit_safe_lock_pct ?? 0}% | T2: ${b.hit_order_audit?.reached_t2_pct ?? 0}% | T3: ${b.hit_order_audit?.reached_t3_pct ?? 0}%<div style="color:#94a3b8;">Conflicts: ${b.hit_order_audit?.same_bar_conflicts ?? 0} (15m: ${b.hit_order_audit?.conflict_15m_sl_first ?? 0} SL / ${b.hit_order_audit?.conflict_15m_tgt_first ?? 0} Tgt)</div></td>
+      <td style="font-size:11px;">${yby || '—'}</td>
+    </tr>`;
+  }).join('');
+}
+
+loadSavedDiscoveryReports();
 setInterval(refreshStatus, 60000);
 </script>
 </body>
