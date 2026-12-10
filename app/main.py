@@ -27,6 +27,9 @@ from app.scheduler import AutoPilotScheduler
 from app.simulator import run_controlled_replay_experiment
 from app.deep_discovery import (
     ALLOWED_DISCOVERY_TFS,
+    ALLOWED_DISCOVERY_VENUES,
+    ALLOWED_DISCOVERY_YEARS,
+    _discovery_storage_key,
     get_discovery_job_status,
     render_discovery_csv,
     render_discovery_markdown,
@@ -409,53 +412,75 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
 
     class DiscoveryStartRequest(BaseModel):
         timeframe: str = "4H"
+        venue: str = "DELTA_INDIA"
+        years: int = 3
+
+    def _save_discovery(vn: str, tf: str, yrs: int, rep: dict) -> None:
+        db.set_state(_discovery_storage_key(vn, yrs, tf), rep)
+        if vn == "DELTA_INDIA" and yrs == 3:
+            db.set_state(f"discovery_report:{tf}", rep)
 
     @app.post("/api/discovery/start")
     def api_start_discovery(req: DiscoveryStartRequest):
-        """Start background 3-year 3,840-combo Deep Alpha Discovery for 4H, 2H, 1H, or 15M."""
+        """Start background multi-year 3,840-combo Deep Alpha Discovery (Delta 3Y or Binance 5Y/7Y)."""
         tf = req.timeframe.strip().upper()
+        vn = req.venue.strip().upper()
+        yrs = int(req.years)
         if tf not in ALLOWED_DISCOVERY_TFS:
             raise HTTPException(status_code=400, detail=f"Only {list(ALLOWED_DISCOVERY_TFS)} are supported.")
+        if vn not in ALLOWED_DISCOVERY_VENUES:
+            raise HTTPException(status_code=400, detail=f"Only {list(ALLOWED_DISCOVERY_VENUES)} are supported.")
+        if yrs not in ALLOWED_DISCOVERY_YEARS:
+            raise HTTPException(status_code=400, detail=f"Only {list(ALLOWED_DISCOVERY_YEARS)} years are supported.")
         try:
-            job = start_discovery_job(tf, save_callback=lambda t, rep: db.set_state(f"discovery_report:{t}", rep))
-            return job
+            return start_discovery_job(tf, venue=vn, years=yrs, save_callback=_save_discovery)
         except RuntimeError as re_err:
             raise HTTPException(status_code=409, detail=str(re_err))
         except ValueError as ve:
             raise HTTPException(status_code=400, detail=str(ve))
 
     @app.get("/api/discovery/status/{tf}")
-    def api_discovery_status(tf: str):
+    def api_discovery_status(tf: str, venue: str = "DELTA_INDIA", years: int = 3):
         tf_up = tf.strip().upper()
         if tf_up not in ALLOWED_DISCOVERY_TFS:
             raise HTTPException(status_code=400, detail=f"Only {list(ALLOWED_DISCOVERY_TFS)} are supported.")
-        return get_discovery_job_status(tf_up)
+        return get_discovery_job_status(tf_up, venue=venue, years=years)
 
     @app.get("/api/discovery/reports")
-    def api_list_discovery_reports():
+    def api_list_discovery_reports(venue: str = "DELTA_INDIA", years: int = 3):
+        vn = venue.strip().upper()
+        yrs = int(years)
         out = {}
         for tf in ALLOWED_DISCOVERY_TFS:
-            val = db.get_state(f"discovery_report:{tf}")
+            eff_yrs = 3 if (vn == "DELTA_INDIA" or tf == "15M") else yrs
+            val = db.get_state(_discovery_storage_key(vn, eff_yrs, tf))
+            if not isinstance(val, dict) and vn == "DELTA_INDIA" and eff_yrs == 3:
+                val = db.get_state(f"discovery_report:{tf}")
             if isinstance(val, dict):
                 out[tf] = val
-        return {"allowed_timeframes": list(ALLOWED_DISCOVERY_TFS), "reports": out}
+        return {"venue": vn, "years": yrs, "allowed_timeframes": list(ALLOWED_DISCOVERY_TFS), "reports": out}
 
     @app.get("/api/discovery/export/{tf}")
-    def api_export_discovery_report(tf: str, fmt: str = "json"):
+    def api_export_discovery_report(tf: str, fmt: str = "json", venue: str = "DELTA_INDIA", years: int = 3):
         tf_up = tf.strip().upper()
+        vn = venue.strip().upper()
         if tf_up not in ALLOWED_DISCOVERY_TFS:
             raise HTTPException(status_code=400, detail=f"Only {list(ALLOWED_DISCOVERY_TFS)} are supported.")
-        rep = db.get_state(f"discovery_report:{tf_up}")
+        eff_yrs = 3 if (vn == "DELTA_INDIA" or tf_up == "15M") else int(years)
+        rep = db.get_state(_discovery_storage_key(vn, eff_yrs, tf_up))
+        if not isinstance(rep, dict) and vn == "DELTA_INDIA" and eff_yrs == 3:
+            rep = db.get_state(f"discovery_report:{tf_up}")
         if not isinstance(rep, dict):
-            raise HTTPException(status_code=404, detail=f"No saved 3-year discovery report for {tf_up} yet.")
+            raise HTTPException(status_code=404, detail=f"No saved {eff_yrs}Y {vn} discovery report for {tf_up} yet.")
         fmt_low = fmt.strip().lower()
+        tag = f"{vn}_{eff_yrs}Y_{tf_up}"
         if fmt_low == "csv":
             body = render_discovery_csv(rep)
-            return PlainTextResponse(content=body, media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Deep_Discovery.csv"'})
+            return PlainTextResponse(content=body, media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tag}_Deep_Discovery.csv"'})
         if fmt_low == "md":
             body = render_discovery_markdown(rep)
-            return PlainTextResponse(content=body, media_type="text/markdown", headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Blueprint_Action_Plan.md"'})
-        return JSONResponse(content=rep, headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Deep_Discovery.json"'})
+            return PlainTextResponse(content=body, media_type="text/markdown", headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tag}_Blueprint_Action_Plan.md"'})
+        return JSONResponse(content=rep, headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tag}_Deep_Discovery.json"'})
 
     return app
 

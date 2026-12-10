@@ -20,6 +20,9 @@ import gc
 import io
 import math
 import threading
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -35,6 +38,108 @@ from app.journal_research import (
 )
 
 ALLOWED_DISCOVERY_TFS = ("4H", "2H", "1H", "15M")
+ALLOWED_DISCOVERY_VENUES = ("DELTA_INDIA", "BINANCE_UM")
+ALLOWED_DISCOVERY_YEARS = (3, 5, 7)
+BINANCE_BASE_FEE = 0.0002            # Binance USD-M Maker 0.02% per leg
+BINANCE_STRESS_FEE = 0.0005 + 0.0001 # Binance USD-M Taker 0.05% + 0.01% slippage = 0.06% per leg
+BINANCE_REST_HOSTS = (
+    "https://fapi.binance.com/fapi/v1/klines",
+    "https://fapi1.binance.com/fapi/v1/klines",
+    "https://fapi2.binance.com/fapi/v1/klines",
+    "https://fapi3.binance.com/fapi/v1/klines",
+    "https://data-api.binance.vision/api/v3/klines",
+)
+
+
+def _discovery_storage_key(venue: str, years: int, tf: str) -> str:
+    return f"discovery_report:{venue}:{years}Y:{tf}"
+
+
+def fetch_binance_ohlcv_range(res: str, start_sec: int, end_sec: int, symbol: str = "BTCUSDT") -> pd.DataFrame:
+    """
+    Fetch multi-year (up to 7Y) Binance USD-M BTCUSDT OHLCV using official data.binance.vision
+    monthly ZIP archives (never geo-blocked on Render US) + multi-mirror REST for current month.
+    """
+    start_dt = datetime.fromtimestamp(start_sec, tz=timezone.utc)
+    end_dt = datetime.fromtimestamp(end_sec, tz=timezone.utc)
+    months: List[str] = []
+    y, m = start_dt.year, start_dt.month
+    while (y, m) <= (end_dt.year, end_dt.month):
+        months.append(f"{y:04d}-{m:02d}")
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+
+    def _fetch_month(ym: str) -> Optional[pd.DataFrame]:
+        url = f"https://data.binance.vision/data/futures/um/monthly/klines/{symbol}/{res}/{symbol}-{res}-{ym}.zip"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; AlphaPulse-AI-Research-Lab/5.1.0)"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read()
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                cname = zf.namelist()[0]
+                text = zf.read(cname).decode("utf-8", errors="ignore")
+            rows = []
+            for line in text.splitlines():
+                parts = line.split(",")
+                if len(parts) < 6 or not parts[0].strip().isdigit():
+                    continue
+                ts_ms = int(parts[0])
+                ts_s = ts_ms // 1000 if ts_ms > 10**11 else ts_ms
+                rows.append((ts_s, float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4]), float(parts[5])))
+            if not rows:
+                return None
+            return pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "volume"])
+        except Exception:
+            return None
+
+    frames: List[pd.DataFrame] = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(_fetch_month, ym) for ym in months]
+        for f in as_completed(futs):
+            df_m = f.result()
+            if df_m is not None and len(df_m) > 0:
+                frames.append(df_m)
+
+    # Heal recent/current month via REST mirrors
+    last_ts = max(int(f["time"].max()) for f in frames) if frames else start_sec
+    if end_sec - last_ts > 3600:
+        cur_ms = (last_ts + 1) * 1000
+        end_ms = end_sec * 1000
+        rest_rows = []
+        for _ in range(15):
+            if cur_ms >= end_ms:
+                break
+            got = None
+            for host in BINANCE_REST_HOSTS:
+                url = f"{host}?symbol={symbol}&interval={res}&startTime={cur_ms}&endTime={end_ms}&limit=1000"
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; AlphaPulse-AI-Research-Lab/5.1.0)"})
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        data = pd.io.json.loads(resp.read().decode("utf-8"))
+                    if isinstance(data, list):
+                        got = data
+                        break
+                except Exception:
+                    continue
+            if not got:
+                break
+            for k in got:
+                ts_s = int(k[0]) // 1000
+                rest_rows.append((ts_s, float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])))
+            nxt = int(got[-1][0]) + 1
+            if nxt <= cur_ms or len(got) < 1000:
+                break
+            cur_ms = nxt
+        if rest_rows:
+            frames.append(pd.DataFrame(rest_rows, columns=["time", "open", "high", "low", "close", "volume"]))
+
+    if not frames:
+        return pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume"])
+    out = pd.concat(frames, ignore_index=True)
+    out = out[(out["time"] >= start_sec) & (out["time"] <= end_sec)]
+    return out.sort_values("time").drop_duplicates("time").reset_index(drop=True)
 TF_TO_RES = {"4H": "4h", "2H": "2h", "1H": "1h", "15M": "15m"}
 TF_TO_SEC = {"4H": 14400, "2H": 7200, "1H": 3600, "15M": 900}
 MIN_TRADES_BY_TF = {"4H": 24, "2H": 36, "1H": 48, "15M": 60}
@@ -809,9 +914,11 @@ def _year_breakdown(bars: np.ndarray, r_arr: np.ndarray, usd_arr: np.ndarray, ye
 
 def run_deep_discovery(
     timeframe: str,
+    venue: str = "DELTA_INDIA",
+    years: int = 3,
     df_override: Optional[pd.DataFrame] = None,
     sub_df_override: Optional[pd.DataFrame] = None,
-    lookback_days: int = 1095,
+    lookback_days: Optional[int] = None,
     progress_cb: Optional[Callable[[int, str, int, int], None]] = None,
 ) -> Dict[str, Any]:
     """
@@ -820,6 +927,18 @@ def run_deep_discovery(
     tf = timeframe.strip().upper()
     if tf not in ALLOWED_DISCOVERY_TFS:
         raise ValueError(f"Unsupported timeframe '{timeframe}'. Allowed: {list(ALLOWED_DISCOVERY_TFS)}")
+    vn = venue.strip().upper()
+    if vn not in ALLOWED_DISCOVERY_VENUES:
+        raise ValueError(f"Unsupported venue '{venue}'. Allowed: {list(ALLOWED_DISCOVERY_VENUES)}")
+    yrs = int(years)
+    if yrs not in ALLOWED_DISCOVERY_YEARS:
+        raise ValueError(f"Unsupported years '{years}'. Allowed: {list(ALLOWED_DISCOVERY_YEARS)}")
+    # Guardrails: Delta India has max ~3Y clean history; 15M capped at 3Y for Render Free 512MB safety
+    effective_years = 3 if (vn == "DELTA_INDIA" or tf == "15M") else yrs
+    lb_days = lookback_days if lookback_days is not None else (effective_years * 365)
+    symbol = "BTCUSD" if vn == "DELTA_INDIA" else "BTCUSDT"
+    base_fee = DELTA_BASE_FEE if vn == "DELTA_INDIA" else BINANCE_BASE_FEE
+    stress_fee = DELTA_STRESS_FEE if vn == "DELTA_INDIA" else BINANCE_STRESS_FEE
 
     t0 = time.time()
     tf_sec = TF_TO_SEC[tf]
@@ -827,14 +946,17 @@ def run_deep_discovery(
     total_combos = len(SETUP_FAMILIES) * 2 * len(REGIME_FILTERS) * len(SL_FORMULAS) * len(EXIT_FORMULAS)
 
     if progress_cb:
-        progress_cb(5, f"Fetching 3-year Delta India {tf} BTCUSD candles...", 0, total_combos)
+        progress_cb(5, f"Fetching {effective_years}Y {vn} {tf} {symbol} candles...", 0, total_combos)
 
     if df_override is not None:
         df = df_override.copy().sort_values("time").drop_duplicates("time").reset_index(drop=True)
     else:
         now_sec = int(time.time())
-        start_sec = now_sec - lookback_days * 86400
-        df = fetch_delta_ohlcv_range(res, start_sec, now_sec)
+        start_sec = now_sec - lb_days * 86400
+        if vn == "DELTA_INDIA":
+            df = fetch_delta_ohlcv_range(res, start_sec, now_sec)
+        else:
+            df = fetch_binance_ohlcv_range(res, start_sec, now_sec, symbol=symbol)
 
     if len(df) < 250:
         raise ValueError(f"Not enough {tf} candles fetched ({len(df)} bars; need >= 250).")
@@ -871,7 +993,7 @@ def run_deep_discovery(
             for ex_cfg in EXIT_FORMULAS:
                 tested += 1
                 bars, r_arr, usd_arr = _simulate_combo_fast(
-                    idxs, is_long, sl_mode, sl_param, ex_cfg, ind, tf_sec, DELTA_BASE_FEE, True
+                    idxs, is_long, sl_mode, sl_param, ex_cfg, ind, tf_sec, base_fee, True
                 )
                 if len(bars) < min_tr:
                     continue
@@ -925,16 +1047,36 @@ def run_deep_discovery(
         if len(top_candidates) >= 30:
             break
 
-    # Fetch 15m intrabar candles for exact SL-first verification of Top 25 candidates (for 4H/2H/1H)
+    # Fetch intrabar sub-candles for exact SL-first verification of Top diverse candidates
     sub_df: Optional[pd.DataFrame] = None
+    sub_res_label = tf
     if tf != "15M":
         if sub_df_override is not None:
             sub_df = sub_df_override.copy().sort_values("time").drop_duplicates("time").reset_index(drop=True)
+            sub_res_label = "15m"
         elif top_candidates:
-            if progress_cb:
-                progress_cb(78, f"Fetching 15m intrabar candles for exact Top-{len(top_candidates)} verification...", tested, total_combos)
             try:
-                sub_df = fetch_delta_ohlcv_range("15m", int(ind["time"][0]), int(ind["time"][-1]) + tf_sec)
+                t_s = int(ind["time"][0])
+                t_e = int(ind["time"][-1]) + tf_sec
+                if vn == "DELTA_INDIA":
+                    sub_res_label = "15m"
+                    if progress_cb:
+                        progress_cb(78, f"Fetching 15m Delta India intrabar candles for Top-{len(top_candidates)}...", tested, total_combos)
+                    sub_df = fetch_delta_ohlcv_range("15m", t_s, t_e)
+                else:
+                    # On 5Y/7Y Binance: use 1h intrabar across ALL 5-7 years for 4H/2H (fast, <15MB RAM);
+                    # for 1H, use 15m intrabar for last 730 days (covers entire Locked Holdout + VAL)
+                    if tf in ("4H", "2H") and effective_years > 3:
+                        sub_res_label = "1h"
+                        if progress_cb:
+                            progress_cb(78, f"Fetching {effective_years}Y 1h Binance intrabar candles for Top-{len(top_candidates)}...", tested, total_combos)
+                        sub_df = fetch_binance_ohlcv_range("1h", t_s, t_e, symbol=symbol)
+                    else:
+                        sub_res_label = "15m"
+                        sub_start = max(t_s, t_e - 730 * 86400) if effective_years > 3 else t_s
+                        if progress_cb:
+                            progress_cb(78, f"Fetching 15m Binance intrabar candles for Top-{len(top_candidates)}...", tested, total_combos)
+                        sub_df = fetch_binance_ohlcv_range("15m", sub_start, t_e, symbol=symbol)
             except Exception:
                 sub_df = None
 
@@ -948,10 +1090,10 @@ def run_deep_discovery(
         ex_cfg = cand["exit_cfg"]
 
         b_bars, b_r, b_usd, hit_order_stats = _simulate_combo_intrabar(
-            idxs, is_long, cand["sl_mode"], cand["sl_param"], ex_cfg, ind, sub_df, tf_sec, DELTA_BASE_FEE, True
+            idxs, is_long, cand["sl_mode"], cand["sl_param"], ex_cfg, ind, sub_df, tf_sec, base_fee, True
         )
         s_bars, s_r, s_usd, _ = _simulate_combo_intrabar(
-            idxs, is_long, cand["sl_mode"], cand["sl_param"], ex_cfg, ind, sub_df, tf_sec, DELTA_STRESS_FEE, True
+            idxs, is_long, cand["sl_mode"], cand["sl_param"], ex_cfg, ind, sub_df, tf_sec, stress_fee, True
         )
 
         m_dev = b_bars < dev_end_bar
@@ -1039,10 +1181,12 @@ def run_deep_discovery(
 
     report = {
         "schema": "alphapulse_deep_discovery_v5_0",
-        "engine_version": "v5.0.1-hit-order",
+        "engine_version": "v5.1.0-multi-year",
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "venue": "DELTA_INDIA",
-        "symbol": "BTCUSD",
+        "venue": vn,
+        "symbol": symbol,
+        "years_requested": yrs,
+        "years_effective": effective_years,
         "timeframe": tf,
         "bars_analyzed": n_bars,
         "date_range": f"{start_iso} to {end_iso}",
@@ -1051,10 +1195,10 @@ def run_deep_discovery(
         "dev_val_survivors": len(screened),
         "top_intrabar_verified": len(verified_results),
         "approved_count": len(approved_list),
-        "intrabar_mode": "15m_SL_FIRST_CONSERVATIVE" if (sub_df is not None and len(sub_df) > 0) else f"{tf}_SL_FIRST_CONSERVATIVE",
+        "intrabar_mode": f"{sub_res_label}_SL_FIRST_CONSERVATIVE" if (sub_df is not None and len(sub_df) > 0) else f"{tf}_SL_FIRST_CONSERVATIVE",
         "cost_model": {
-            "base_fee_per_leg": DELTA_BASE_FEE,
-            "stress_fee_per_leg": DELTA_STRESS_FEE,
+            "base_fee_per_leg": base_fee,
+            "stress_fee_per_leg": stress_fee,
             "funding_per_8h": FUNDING_PER_8H,
         },
         "elapsed_sec": elapsed,
@@ -1071,61 +1215,73 @@ def run_deep_discovery(
 
 def start_discovery_job(
     timeframe: str,
-    save_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    venue: str = "DELTA_INDIA",
+    years: int = 3,
+    save_callback: Optional[Callable[[str, str, int, Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Launch background discovery thread for Render Free (avoids HTTP timeout)."""
     tf = timeframe.strip().upper()
+    vn = venue.strip().upper()
+    yrs = int(years)
     if tf not in ALLOWED_DISCOVERY_TFS:
         raise ValueError(f"Unsupported timeframe '{timeframe}'. Allowed: {list(ALLOWED_DISCOVERY_TFS)}")
+    if vn not in ALLOWED_DISCOVERY_VENUES:
+        raise ValueError(f"Unsupported venue '{venue}'. Allowed: {list(ALLOWED_DISCOVERY_VENUES)}")
+    if yrs not in ALLOWED_DISCOVERY_YEARS:
+        raise ValueError(f"Unsupported years '{years}'. Allowed: {list(ALLOWED_DISCOVERY_YEARS)}")
+    eff_yrs = 3 if (vn == "DELTA_INDIA" or tf == "15M") else yrs
+    job_key = f"{vn}:{eff_yrs}Y:{tf}"
 
     with _JOBS_LOCK:
-        # Prevent running 2 heavy jobs simultaneously on 512MB RAM
-        for other_tf, j in _ACTIVE_JOBS.items():
+        for other_k, j in _ACTIVE_JOBS.items():
             if j.get("status") == "RUNNING":
-                raise RuntimeError(f"Discovery job already running for {other_tf} ({j.get('pct', 0)}%). Wait for it to finish.")
+                raise RuntimeError(f"Discovery job already running for {other_k} ({j.get('pct', 0)}%). Wait for it to finish.")
         job = {
+            "job_key": job_key,
+            "venue": vn,
+            "years": eff_yrs,
             "timeframe": tf,
             "status": "RUNNING",
             "pct": 1,
-            "stage": f"Starting 3,840-combo discovery for {tf}...",
+            "stage": f"Starting {eff_yrs}Y {vn} 3,840-combo discovery for {tf}...",
             "combos_tested": 0,
             "total_combos": 3840,
             "started_at": time.time(),
             "elapsed_sec": 0.0,
             "error": None,
         }
-        _ACTIVE_JOBS[tf] = job
+        _ACTIVE_JOBS[job_key] = job
 
     def _worker() -> None:
         def _cb(pct: int, stage: str, tested: int, total: int) -> None:
             with _JOBS_LOCK:
-                if tf in _ACTIVE_JOBS:
-                    _ACTIVE_JOBS[tf].update({
+                if job_key in _ACTIVE_JOBS:
+                    _ACTIVE_JOBS[job_key].update({
                         "pct": pct,
                         "stage": stage,
                         "combos_tested": tested,
                         "total_combos": total,
-                        "elapsed_sec": round(time.time() - _ACTIVE_JOBS[tf]["started_at"], 1),
+                        "elapsed_sec": round(time.time() - _ACTIVE_JOBS[job_key]["started_at"], 1),
                     })
         try:
-            rep = run_deep_discovery(tf, progress_cb=_cb)
+            rep = run_deep_discovery(tf, venue=vn, years=eff_yrs, progress_cb=_cb)
             if save_callback:
-                save_callback(tf, rep)
+                save_callback(vn, tf, eff_yrs, rep)
             with _JOBS_LOCK:
-                _ACTIVE_JOBS[tf].update({
+                _ACTIVE_JOBS[job_key].update({
                     "status": "COMPLETED",
                     "pct": 100,
-                    "stage": f"Done: {rep['approved_count']} Approved / {rep['total_combinations_tested']:,} tested.",
+                    "stage": f"Done ({vn} {eff_yrs}Y {tf}): {rep['approved_count']} Approved / {rep['total_combinations_tested']:,} tested.",
                     "elapsed_sec": rep["elapsed_sec"],
                     "approved_count": rep["approved_count"],
                 })
         except Exception as exc:
             with _JOBS_LOCK:
-                _ACTIVE_JOBS[tf].update({
+                _ACTIVE_JOBS[job_key].update({
                     "status": "FAILED",
                     "stage": f"Error: {exc}",
                     "error": str(exc),
-                    "elapsed_sec": round(time.time() - _ACTIVE_JOBS[tf]["started_at"], 1),
+                    "elapsed_sec": round(time.time() - _ACTIVE_JOBS[job_key]["started_at"], 1),
                 })
 
     th = threading.Thread(target=_worker, daemon=True)
@@ -1133,12 +1289,15 @@ def start_discovery_job(
     return dict(job)
 
 
-def get_discovery_job_status(timeframe: str) -> Dict[str, Any]:
+def get_discovery_job_status(timeframe: str, venue: str = "DELTA_INDIA", years: int = 3) -> Dict[str, Any]:
     tf = timeframe.strip().upper()
+    vn = venue.strip().upper()
+    eff_yrs = 3 if (vn == "DELTA_INDIA" or tf == "15M") else int(years)
+    job_key = f"{vn}:{eff_yrs}Y:{tf}"
     with _JOBS_LOCK:
-        job = _ACTIVE_JOBS.get(tf)
+        job = _ACTIVE_JOBS.get(job_key)
         if not job:
-            return {"timeframe": tf, "status": "IDLE", "pct": 0, "stage": "Not started yet."}
+            return {"job_key": job_key, "venue": vn, "years": eff_yrs, "timeframe": tf, "status": "IDLE", "pct": 0, "stage": "Not started yet."}
         out = dict(job)
         if out["status"] == "RUNNING":
             out["elapsed_sec"] = round(time.time() - out["started_at"], 1)
@@ -1175,7 +1334,7 @@ def render_discovery_csv(rep: Dict[str, Any]) -> str:
 def render_discovery_markdown(rep: Dict[str, Any]) -> str:
     tf = rep["timeframe"]
     lines = [
-        f"# AlphaPulse 3-Year Deep Alpha Discovery Blueprint — {tf} (Delta India BTCUSD)",
+        f"# AlphaPulse {rep.get('years_effective', 3)}-Year Deep Alpha Discovery Blueprint — {tf} ({rep.get('venue', 'DELTA_INDIA')} {rep.get('symbol', 'BTCUSD')})",
         "",
         f"- **Generated (UTC):** `{rep['generated_at_utc']}`",
         f"- **Date Range:** `{rep['date_range']}` ({rep['bars_analyzed']} bars)",
