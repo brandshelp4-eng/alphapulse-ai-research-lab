@@ -240,7 +240,7 @@
   <div class="card" id="discoveryPanel" style="margin-top:18px;border:1px solid #0f766e;">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
       <div>
-        <h2 style="margin:0;color:#2dd4bf;">3-Year Deep Alpha Discovery Engine (4H / 2H / 1H / 15M)</h2>
+        <h2 style="margin:0;color:#2dd4bf;">Multi-Year Deep Alpha Discovery Engine (3Y / 5Y / 7Y • 4H / 2H / 1H / 15M)</h2>
         <div style="font-size:12px;color:#94a3b8;margin-top:4px;">3,840 Combos/TF (8 Setups × Long/Short × 5 Regime/Session Filters × 4 SL Formulas × 12 T1/T2/T3/Trail Exits) • Real 3-Year Delta India Candles • DEV→VAL→Holdout + 15m Intrabar + 3x Stress + Year-by-Year (2024/2025/2026)</div>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -250,7 +250,15 @@
         <button class="btn" onclick="showDiscoveryTf('15M')">15M Saved</button>
       </div>
     </div>
-    <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <label for="discoveryModeSelect" style="font-size:12px;color:#cbd5e1;font-weight:600;">Exchange &amp; Years:</label>
+      <select id="discoveryModeSelect" onchange="loadSavedDiscoveryReports()" style="background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 10px;font-size:13px;">
+        <option value="DELTA_INDIA|3">Delta India (BTCUSD) • 3 Years (Exact Live Venue)</option>
+        <option value="BINANCE_UM|5">Binance USD-M (BTCUSDT) • 5 Years (Bull + Bear)</option>
+        <option value="BINANCE_UM|7">Binance USD-M (BTCUSDT) • 7 Years (Full 2019–2026)</option>
+      </select>
+    </div>
+    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
       <button class="btn" style="background:#0f766e;color:#fff;" onclick="startDeepDiscovery('4H')">Run 4H (3,840)</button>
       <button class="btn" style="background:#0369a1;color:#fff;" onclick="startDeepDiscovery('2H')">Run 2H (3,840)</button>
       <button class="btn" style="background:#1d4ed8;color:#fff;" onclick="startDeepDiscovery('1H')">Run 1H (3,840)</button>
@@ -276,7 +284,7 @@
               <th>ALL R (USD)</th>
               <th>Stress (HO)</th>
               <th>First-Hit Order (15m)</th>
-              <th>Years (2024–26)</th>
+              <th>Year-by-Year</th>
             </tr>
           </thead>
           <tbody id="discoveryBpBody"></tbody>
@@ -535,13 +543,26 @@ loadSavedJournalReports();
 let _discoveryCache = {};
 let _discoveryPollTimer = null;
 
+function getDiscoveryMode() {
+  const el = document.getElementById('discoveryModeSelect');
+  const val = el ? el.value : 'DELTA_INDIA|3';
+  const parts = val.split('|');
+  return { venue: parts[0] || 'DELTA_INDIA', years: parseInt(parts[1] || '3', 10) };
+}
+
 async function loadSavedDiscoveryReports() {
+  const { venue, years } = getDiscoveryMode();
   try {
-    const r = await fetch('/api/discovery/reports');
+    const r = await fetch(`/api/discovery/reports?venue=${venue}&years=${years}`);
     const d = await r.json();
     _discoveryCache = d.reports || {};
     const first = ['4H', '2H', '1H', '15M'].find(t => _discoveryCache[t]);
-    if (first) renderDiscoveryReport(_discoveryCache[first]);
+    if (first) {
+      renderDiscoveryReport(_discoveryCache[first]);
+    } else {
+      const box = document.getElementById('discoveryResultBox');
+      if (box) box.style.display = 'none';
+    }
   } catch (e) {}
 }
 
@@ -569,7 +590,7 @@ async function startDeepDiscovery(tf) {
     const r = await fetch('/api/discovery/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ timeframe: tf })
+      body: JSON.stringify({ timeframe: tf, venue: getDiscoveryMode().venue, years: getDiscoveryMode().years })
     });
     const d = await r.json();
     if (!r.ok) {
@@ -587,7 +608,8 @@ async function pollDiscoveryStatus(tf) {
   const bar = document.getElementById('discoveryProgressBar');
   const st = document.getElementById('discoveryStatus');
   try {
-    const r = await fetch(`/api/discovery/status/${tf}`);
+    const { venue, years } = getDiscoveryMode();
+    const r = await fetch(`/api/discovery/status/${tf}?venue=${venue}&years=${years}`);
     const d = await r.json();
     bar.style.width = `${d.pct || 0}%`;
     st.textContent = `[${tf}] ${d.pct || 0}% • ${d.stage || ''} (${d.elapsed_sec || 0}s)`;
@@ -607,14 +629,16 @@ function renderDiscoveryReport(rep) {
   const box = document.getElementById('discoveryResultBox');
   box.style.display = 'block';
   const tf = rep.timeframe;
+  const rVn = rep.venue || 'DELTA_INDIA';
+  const rYrs = rep.years_effective || 3;
   document.getElementById('discoveryHeadline').innerHTML = `
-    <div><strong style="color:#2dd4bf;">${tf} 3-Year Deep Discovery Complete</strong> (${rep.bars_analyzed} bars | ${rep.date_range} | ${rep.intrabar_mode} | ${rep.elapsed_sec}s)</div>
+    <div><strong style="color:#2dd4bf;">${rVn} ${rYrs}Y • ${tf} Deep Discovery Complete</strong> (${rep.bars_analyzed} bars | ${rep.date_range} | ${rep.intrabar_mode} | ${rep.elapsed_sec}s)</div>
     <div>• Tested: <strong>${Number(rep.total_combinations_tested).toLocaleString()}</strong> combinations | DEV+VAL Survivors: <strong>${rep.dev_val_survivors}</strong> | <strong style="color:${rep.approved_count>0?'#4ade80':'#f87171'};">Approved Blueprints: ${rep.approved_count}</strong></div>
   `;
   document.getElementById('discoveryExportLinks').innerHTML = `
-    <a class="btn" style="text-decoration:none;background:#0f766e;color:#fff;" href="/api/discovery/export/${tf}?fmt=md" target="_blank">Download Blueprint Plan (.md)</a>
-    <a class="btn" style="text-decoration:none;background:#1d4ed8;color:#fff;" href="/api/discovery/export/${tf}?fmt=csv" target="_blank">Download Top Blueprints (.csv)</a>
-    <a class="btn" style="text-decoration:none;background:#334155;color:#fff;" href="/api/discovery/export/${tf}?fmt=json" target="_blank">Download Full JSON</a>
+    <a class="btn" style="text-decoration:none;background:#0f766e;color:#fff;" href="/api/discovery/export/${tf}?fmt=md&venue=${rVn}&years=${rYrs}" target="_blank">Download Blueprint Plan (.md)</a>
+    <a class="btn" style="text-decoration:none;background:#1d4ed8;color:#fff;" href="/api/discovery/export/${tf}?fmt=csv&venue=${rVn}&years=${rYrs}" target="_blank">Download Top Blueprints (.csv)</a>
+    <a class="btn" style="text-decoration:none;background:#334155;color:#fff;" href="/api/discovery/export/${tf}?fmt=json&venue=${rVn}&years=${rYrs}" target="_blank">Download Full JSON</a>
   `;
   const tb = document.getElementById('discoveryBpBody');
   const rows = (rep.top_blueprints || []).slice(0, 15);
