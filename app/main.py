@@ -25,6 +25,14 @@ from app.paper_validator import evaluate_all_trials, sync_enrolled_trials
 from app.planner import run_autonomous_planner
 from app.scheduler import AutoPilotScheduler
 from app.simulator import run_controlled_replay_experiment
+from app.deep_discovery import (
+    ALLOWED_DISCOVERY_TFS,
+    get_discovery_job_status,
+    render_discovery_csv,
+    render_discovery_markdown,
+    run_deep_discovery,
+    start_discovery_job,
+)
 from app.journal_research import (
     ALLOWED_JOURNAL_TFS,
     render_journal_grid_csv,
@@ -398,6 +406,56 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             body = render_journal_markdown(rep)
             return PlainTextResponse(content=body, media_type="text/markdown", headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Action_Plan.md"'})
         return JSONResponse(content=rep, headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Journal_Research.json"'})
+
+    class DiscoveryStartRequest(BaseModel):
+        timeframe: str = "4H"
+
+    @app.post("/api/discovery/start")
+    def api_start_discovery(req: DiscoveryStartRequest):
+        """Start background 3-year 3,840-combo Deep Alpha Discovery for 4H, 2H, 1H, or 15M."""
+        tf = req.timeframe.strip().upper()
+        if tf not in ALLOWED_DISCOVERY_TFS:
+            raise HTTPException(status_code=400, detail=f"Only {list(ALLOWED_DISCOVERY_TFS)} are supported.")
+        try:
+            job = start_discovery_job(tf, save_callback=lambda t, rep: db.set_state(f"discovery_report:{t}", rep))
+            return job
+        except RuntimeError as re_err:
+            raise HTTPException(status_code=409, detail=str(re_err))
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+
+    @app.get("/api/discovery/status/{tf}")
+    def api_discovery_status(tf: str):
+        tf_up = tf.strip().upper()
+        if tf_up not in ALLOWED_DISCOVERY_TFS:
+            raise HTTPException(status_code=400, detail=f"Only {list(ALLOWED_DISCOVERY_TFS)} are supported.")
+        return get_discovery_job_status(tf_up)
+
+    @app.get("/api/discovery/reports")
+    def api_list_discovery_reports():
+        out = {}
+        for tf in ALLOWED_DISCOVERY_TFS:
+            val = db.get_state(f"discovery_report:{tf}")
+            if isinstance(val, dict):
+                out[tf] = val
+        return {"allowed_timeframes": list(ALLOWED_DISCOVERY_TFS), "reports": out}
+
+    @app.get("/api/discovery/export/{tf}")
+    def api_export_discovery_report(tf: str, fmt: str = "json"):
+        tf_up = tf.strip().upper()
+        if tf_up not in ALLOWED_DISCOVERY_TFS:
+            raise HTTPException(status_code=400, detail=f"Only {list(ALLOWED_DISCOVERY_TFS)} are supported.")
+        rep = db.get_state(f"discovery_report:{tf_up}")
+        if not isinstance(rep, dict):
+            raise HTTPException(status_code=404, detail=f"No saved 3-year discovery report for {tf_up} yet.")
+        fmt_low = fmt.strip().lower()
+        if fmt_low == "csv":
+            body = render_discovery_csv(rep)
+            return PlainTextResponse(content=body, media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Deep_Discovery.csv"'})
+        if fmt_low == "md":
+            body = render_discovery_markdown(rep)
+            return PlainTextResponse(content=body, media_type="text/markdown", headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Blueprint_Action_Plan.md"'})
+        return JSONResponse(content=rep, headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tf_up}_Deep_Discovery.json"'})
 
     return app
 
