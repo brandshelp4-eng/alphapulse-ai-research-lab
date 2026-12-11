@@ -762,7 +762,125 @@ function renderDiscoveryReport(rep) {
   }).join('');
 }
 
+let _m4hPollTimer = null;
+async function startMonthly4hLab() {
+  const pw = document.getElementById('m4hProgressWrap');
+  const pb = document.getElementById('m4hProgressBar');
+  const st = document.getElementById('m4hStatus');
+  pw.style.display = 'block'; pb.style.width = '3%';
+  st.textContent = 'Starting 10,000+ 4H Monthly-Consistency experiments...';
+  try {
+    const r = await fetch('/api/monthly4h/start', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) { st.textContent = d.detail || 'Could not start job.'; return; }
+    if (_m4hPollTimer) clearInterval(_m4hPollTimer);
+    _m4hPollTimer = setInterval(pollMonthly4hStatus, 2500);
+  } catch (e) { st.textContent = 'Error: ' + e.message; }
+}
+async function pollMonthly4hStatus() {
+  try {
+    const r = await fetch('/api/monthly4h/status');
+    const d = await r.json();
+    document.getElementById('m4hProgressBar').style.width = (d.progress_pct || 0) + '%';
+    document.getElementById('m4hStatus').textContent = `[${d.progress_pct || 0}%] ${d.stage || ''} (${d.elapsed_s || 0}s)`;
+    if (d.status === 'completed') { clearInterval(_m4hPollTimer); _m4hPollTimer = null; await loadSavedMonthly4h(); }
+    else if (d.status === 'error') { clearInterval(_m4hPollTimer); _m4hPollTimer = null; }
+  } catch (e) {}
+}
+async function loadSavedMonthly4h() {
+  try {
+    const r = await fetch('/api/monthly4h/report');
+    const d = await r.json();
+    if (!d.saved || !d.report) return;
+    renderMonthly4hReport(d.report);
+  } catch (e) {}
+}
+function renderMonthly4hReport(rep) {
+  document.getElementById('m4hResultBox').style.display = 'block';
+  const wb = rep.winner_btc || {}; const wm = wb.metrics || {}; const wc = wb.conservative_sl_first || {};
+  const wr = wb.recovery_audit || {}; const wp = rep.winner_portfolio || {}; const pm = wp.metrics || {};
+  document.getElementById('m4hHeadline').innerHTML = `
+    <div><strong style="color:#fbbf24;">4H Monthly-Consistency Complete</strong> • <strong>${Number(rep.total_experiments || 0).toLocaleString()}</strong> experiments in ${rep.elapsed_s}s</div>
+    <div>• <strong>#1 BTC 4H Winner:</strong> <span style="color:#4ade80;font-weight:700;">${wm.pos_60}/60 (${((wm.pos_60/60)*100).toFixed(1)}%) Positive Months</span> | OOS 36m: <strong>${wm.pos_36}/36</strong> | PF <strong>${wm.pf}</strong> | Maker <strong>+${wm.maker_60_pct}% ($${Number(wm.maker_60_usd||0).toLocaleString()})</strong> | DD ${wm.max_dd_pct}%</div>
+    <div>• <strong>Conservative SL-First:</strong> ${wc.pos_60 ?? '-'}/60 | PF ${wc.pf ?? '-'} | <strong>Recovery:</strong> Day-10 ${wr.neg_day10_rec_pct ?? 0}% | Dip &le;-$2k ${wr.dip_2k_rec_pct ?? 0}%</div>
+    ${pm.pos_60 ? `<div>• <strong>#1 6-Engine Portfolio:</strong> ${pm.pos_60}/60 positive | PF ${pm.pf} | <strong style="color:#4ade80;">Max DD ${pm.max_dd_pct}% • Worst Month ${pm.worst_m_pct}%</strong></div>` : ''}
+  `;
+  document.getElementById('m4hExportLinks').innerHTML = `
+    <a class="btn" style="text-decoration:none;background:#d97706;color:#fff;" href="/api/monthly4h/export?fmt=md" target="_blank">Download Full Report (.md)</a>
+    <a class="btn" style="text-decoration:none;background:#1d4ed8;color:#fff;" href="/api/monthly4h/export?fmt=csv" target="_blank">Download 60-Month CSV</a>
+    <a class="btn" style="text-decoration:none;background:#334155;color:#fff;" href="/api/monthly4h/export?fmt=json" target="_blank">Download Full JSON</a>
+  `;
+  document.getElementById('m4hLeaderBody').innerHTML = (rep.leaderboard || []).map((item, idx) => {
+    const m = item.metrics || {};
+    return `<tr><td>${idx+1}</td><td style="font-size:11px;"><strong>${item.category}</strong><br>${item.label}</td><td>${m.trades_60}</td><td><strong style="color:#4ade80;">${m.pos_60}/60</strong> (${m.pos_36}/36)</td><td>${m.win_pct_60}% / <strong>${m.pf}</strong></td><td><strong style="color:#4ade80;">+${m.maker_60_pct}%</strong><div style="font-size:11px;">$${Number(m.maker_60_usd||0).toLocaleString()}</div></td><td>+${m.taker_60_pct}%</td><td>${m.max_dd_pct}% / <span style="color:#f87171;">${m.worst_m_pct}%</span></td></tr>`;
+  }).join('');
+  document.getElementById('m4hMonthlyBody').innerHTML = (wb.monthly_60_breakdown || []).map(row => {
+    const isYr = String(row.ym).startsWith('YEAR'); const col = row.pct >= 0 ? '#4ade80' : '#f87171';
+    return `<tr style="${isYr?'background:#1e293b;font-weight:700;':''}"><td>${row.ym}${isYr&&row.pos_months!==undefined?` (${row.pos_months}/${row.total_months} Green)`:''}</td><td>${row.trades}</td><td>${row.hit}</td><td>${row.sl}</td><td style="color:${col};">$${Number(row.usd).toLocaleString()}</td><td style="color:${col};">${row.pct>=0?'+':''}${row.pct}%</td></tr>`;
+  }).join('');
+}
+
+let _s4hPollTimer = null;
+async function startSniper4hLab() {
+  const pw = document.getElementById('s4hProgressWrap');
+  const pb = document.getElementById('s4hProgressBar');
+  const st = document.getElementById('s4hStatus');
+  pw.style.display = 'block'; pb.style.width = '3%';
+  st.textContent = 'Starting 16-Family 4H Sniper Trade-Capture Discovery (100% Strict SL-First)...';
+  try {
+    const r = await fetch('/api/sniper4h/start', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) { st.textContent = d.detail || 'Could not start job.'; return; }
+    if (_s4hPollTimer) clearInterval(_s4hPollTimer);
+    _s4hPollTimer = setInterval(pollSniper4hStatus, 2500);
+  } catch (e) { st.textContent = 'Error: ' + e.message; }
+}
+async function pollSniper4hStatus() {
+  try {
+    const r = await fetch('/api/sniper4h/status');
+    const d = await r.json();
+    document.getElementById('s4hProgressBar').style.width = (d.progress_pct || 0) + '%';
+    document.getElementById('s4hStatus').textContent = `[${d.progress_pct || 0}%] ${d.stage || ''} (${d.elapsed_s || 0}s)`;
+    if (d.status === 'completed') { clearInterval(_s4hPollTimer); _s4hPollTimer = null; await loadSavedSniper4h(); }
+    else if (d.status === 'error') { clearInterval(_s4hPollTimer); _s4hPollTimer = null; }
+  } catch (e) {}
+}
+async function loadSavedSniper4h() {
+  try {
+    const r = await fetch('/api/sniper4h/report');
+    const d = await r.json();
+    if (!d.saved || !d.report) return;
+    renderSniper4hReport(d.report);
+  } catch (e) {}
+}
+function renderSniper4hReport(rep) {
+  document.getElementById('s4hResultBox').style.display = 'block';
+  const w = rep.winner || {}; const m = w.metrics || {};
+  const eth = w.blind_eth_4h || {}; const sol = w.blind_sol_4h || {};
+  document.getElementById('s4hHeadline').innerHTML = `
+    <div><strong style="color:#4ade80;">16-Family 4H Sniper Discovery Complete</strong> • <strong>${Number(rep.total_experiments || 0).toLocaleString()}</strong> Strict SL-First tests in ${rep.elapsed_s}s</div>
+    <div>• <strong>#1 Winner:</strong> <code>${w.label || ''}</code></div>
+    <div>• <strong>BTC 4H:</strong> <span style="color:#4ade80;font-weight:700;">${m.pos_60}/60 (${((m.pos_60/60)*100).toFixed(1)}%) Green</span> (Red: ${m.neg_60}) | OOS 48m: <strong>${m.pos_48}/48</strong> | OOS 36m: <strong>${m.pos_36}/36</strong> | All 113m: <strong>${m.pos_all}/${m.tot_all_m}</strong> | PF_OOS <strong>${m.pf_oos}</strong> | Maker <strong>+${m.maker_60_r}R ($${Number(m.maker_60_usd||0).toLocaleString()})</strong> | Worst M: ${m.worst_m_r}R</div>
+    <div>• <strong>Blind Cross-Asset Proof (Zero Re-Tuning):</strong> ETH 4H <strong>${eth.pos_60 ?? '-'}/60</strong> (+${eth.maker_60_r ?? '-'}R, PF_OOS ${eth.pf_oos ?? '-'}) | SOL 4H <strong>${sol.pos_60 ?? '-'}/60</strong> (+${sol.maker_60_r ?? '-'}R, PF_OOS ${sol.pf_oos ?? '-'})</div>
+  `;
+  document.getElementById('s4hExportLinks').innerHTML = `
+    <a class="btn" style="text-decoration:none;background:#16a34a;color:#fff;" href="/api/sniper4h/export?fmt=md" target="_blank">Download Sniper Report (.md)</a>
+    <a class="btn" style="text-decoration:none;background:#1d4ed8;color:#fff;" href="/api/sniper4h/export?fmt=csv" target="_blank">Download 60-Month CSV</a>
+    <a class="btn" style="text-decoration:none;background:#334155;color:#fff;" href="/api/sniper4h/export?fmt=json" target="_blank">Download Full JSON</a>
+  `;
+  document.getElementById('s4hLeaderBody').innerHTML = (rep.leaderboard || []).map(item => {
+    const im = item.metrics || {};
+    return `<tr><td>${item.rank}</td><td style="font-size:11px;"><strong>${item.family}</strong><br>${item.label}</td><td><strong style="color:#4ade80;">${im.pos_60}/60</strong> (Red ${im.neg_60})</td><td>${im.pos_48}/48 (${im.pos_36}/36)</td><td>${im.trades_60} / ${im.win_pct_60}%</td><td>${im.pf_all} / <strong style="color:#4ade80;">${im.pf_oos}</strong></td><td><strong style="color:#4ade80;">+${im.maker_60_r}R</strong><div style="font-size:11px;">$${Number(im.maker_60_usd||0).toLocaleString()}</div></td><td>${im.max_dd_r}R / <span style="color:#f87171;">${im.worst_m_r}R</span></td></tr>`;
+  }).join('');
+  document.getElementById('s4hMonthlyBody').innerHTML = (w.monthly_60_breakdown || []).map(row => {
+    const isYr = String(row.ym).startsWith('YEAR'); const col = row.r >= 0 ? '#4ade80' : '#f87171';
+    return `<tr style="${isYr?'background:#1e293b;font-weight:700;':''}"><td>${row.ym}${isYr&&row.pos_months!==undefined?` (${row.pos_months}/${row.total_months} Green)`:''}</td><td>${row.trades}</td><td>${row.hit}</td><td>${row.sl}</td><td style="color:${col};">${row.r>=0?'+':''}${row.r}R</td><td style="color:${col};">$${Number(row.usd).toLocaleString()}</td></tr>`;
+  }).join('');
+}
+
 loadSavedDiscoveryReports();
+loadSavedMonthly4h();
+loadSavedSniper4h();
 setInterval(refreshStatus, 60000);
 </script>
 </body>
