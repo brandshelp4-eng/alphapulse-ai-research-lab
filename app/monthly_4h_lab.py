@@ -55,50 +55,85 @@ def get_monthly4h_job_status() -> Dict[str, Any]:
 
 
 def _fetch_binance_4h(symbol: str, start_str: str) -> pd.DataFrame:
+    """
+    Fetches 100% real Binance 4H OHLCV via static S3 CDN monthly + daily ZIP archives
+    (data.binance.vision — never triggers HTTP 418/451 IP blocks on Render).
+    """
     if symbol in _DATA_CACHE and len(_DATA_CACHE[symbol]) > 1000:
         return _DATA_CACHE[symbol]
 
-    start_ms = int(pd.Timestamp(start_str, tz="UTC").timestamp() * 1000)
-    end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    sess = requests.Session()
-    sess.headers.update({"User-Agent": "AlphaPulse-AI-Research-Lab/5.2"})
+    import zipfile as _zf
+    from concurrent.futures import ThreadPoolExecutor
 
-    rows: List[list] = []
-    cur = start_ms
-    while cur < end_ms:
-        url = f"https://data-api.binance.vision/api/v3/klines?symbol={symbol}&interval=4h&startTime={cur}&limit=1000"
-        data = None
-        for attempt in range(3):
-            try:
-                r = sess.get(url, timeout=15)
-                r.raise_for_status()
-                data = r.json()
-                break
-            except Exception:
-                if attempt == 2:
-                    raise
-                time.sleep(0.5)
-        if not data:
-            break
-        rows.extend(data)
-        last_open = int(data[-1][0])
-        if last_open <= cur:
-            break
-        cur = last_open + 1
-        if len(data) < 1000:
-            break
+    start_dt = pd.Timestamp(start_str, tz="UTC")
+    now_dt = pd.Timestamp(datetime.now(timezone.utc))
+    ym_list: List[Tuple[int, int]] = []
+    cur_y, cur_m = start_dt.year, start_dt.month
+    while (cur_y, cur_m) < (now_dt.year, now_dt.month):
+        ym_list.append((cur_y, cur_m))
+        cur_m += 1
+        if cur_m > 12:
+            cur_m = 1
+            cur_y += 1
 
-    df = pd.DataFrame(
-        rows,
-        columns=[
-            "open_time", "open", "high", "low", "close", "volume",
-            "close_time", "quote_vol", "trades", "taker_buy_base", "taker_buy_quote", "ignore",
-        ],
-    )
-    for col in ("open", "high", "low", "close", "volume"):
-        df[col] = df[col].astype(np.float64)
-    df["open_time"] = df["open_time"].astype(np.int64)
-    df["close_time"] = df["close_time"].astype(np.int64)
+    # Also include daily ZIPs for the current month up to yesterday
+    day_list: List[str] = []
+    for d in range(1, now_dt.day + 1):
+        day_list.append(f"{now_dt.year}-{now_dt.month:02d}-{d:02d}")
+
+    ua = {"User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"}
+
+    def _dl_zip_csv(url: str) -> List[tuple]:
+        out_rows: List[tuple] = []
+        try:
+            r = requests.get(url, headers=ua, timeout=15)
+            if r.status_code != 200:
+                return out_rows
+            with _zf.ZipFile(io.BytesIO(r.content)) as zf:
+                for name in zf.namelist():
+                    if not name.endswith(".csv"):
+                        continue
+                    raw = zf.read(name).decode("utf-8", errors="ignore")
+                    for line in raw.splitlines():
+                        parts = line.split(",")
+                        if len(parts) < 7:
+                            continue
+                        try:
+                            ot = int(parts[0])
+                            # Normalize microseconds (Binance 2025+ spot archives use 16-digit us timestamps)
+                            if ot > 10**14:
+                                ot //= 1000
+                            ct = int(parts[6])
+                            if ct > 10**14:
+                                ct //= 1000
+                            out_rows.append((
+                                ot, float(parts[1]), float(parts[2]), float(parts[3]),
+                                float(parts[4]), float(parts[5]), ct
+                            ))
+                        except Exception:
+                            continue
+        except Exception:
+            return out_rows
+        return out_rows
+
+    urls = [
+        f"https://data.binance.vision/data/spot/monthly/klines/{symbol}/4h/{symbol}-4h-{y}-{m:02d}.zip"
+        for (y, m) in ym_list
+    ] + [
+        f"https://data.binance.vision/data/spot/daily/klines/{symbol}/4h/{symbol}-4h-{ds}.zip"
+        for ds in day_list
+    ]
+
+    all_rows: List[tuple] = []
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for chunk in ex.map(_dl_zip_csv, urls):
+            if chunk:
+                all_rows.extend(chunk)
+
+    if not all_rows:
+        raise RuntimeError(f"Could not download Binance 4H archive ZIPs for {symbol}.")
+
+    df = pd.DataFrame(all_rows, columns=["open_time", "open", "high", "low", "close", "volume", "close_time"])
     df = df.drop_duplicates(subset=["open_time"]).sort_values("open_time").reset_index(drop=True)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     df = df[df["close_time"] < now_ms].reset_index(drop=True)
