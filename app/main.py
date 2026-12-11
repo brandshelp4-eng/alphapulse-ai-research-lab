@@ -36,6 +36,20 @@ from app.deep_discovery import (
     run_deep_discovery,
     start_discovery_job,
 )
+from app.monthly_4h_lab import (
+    MONTHLY_4H_STORAGE_KEY,
+    get_monthly4h_job_status,
+    render_monthly4h_csv,
+    render_monthly4h_markdown,
+    start_monthly4h_job,
+)
+from app.sniper_4h_lab import (
+    SNIPER_4H_STORAGE_KEY,
+    get_sniper4h_job_status,
+    render_sniper4h_csv,
+    render_sniper4h_markdown,
+    start_sniper4h_job,
+)
 from app.journal_research import (
     ALLOWED_JOURNAL_TFS,
     render_journal_grid_csv,
@@ -481,6 +495,96 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
             body = render_discovery_markdown(rep)
             return PlainTextResponse(content=body, media_type="text/markdown", headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tag}_Blueprint_Action_Plan.md"'})
         return JSONResponse(content=rep, headers={"Content-Disposition": f'attachment; filename="AlphaPulse_{tag}_Deep_Discovery.json"'})
+
+    def _save_monthly4h(rep: dict) -> None:
+        db.set_state(MONTHLY_4H_STORAGE_KEY, rep)
+
+    @app.post("/api/monthly4h/start")
+    def api_start_monthly4h():
+        """Start background 10,000+ 4H Monthly-Consistency Research Engine (BTC/ETH/SOL real Binance 4H + Delta fees)."""
+        try:
+            return start_monthly4h_job(save_callback=_save_monthly4h)
+        except RuntimeError as re_err:
+            raise HTTPException(status_code=409, detail=str(re_err))
+
+    @app.get("/api/monthly4h/status")
+    def api_monthly4h_status():
+        return get_monthly4h_job_status()
+
+    @app.get("/api/monthly4h/report")
+    def api_monthly4h_report():
+        rep = db.get_state(MONTHLY_4H_STORAGE_KEY)
+        if not isinstance(rep, dict):
+            return {"saved": False, "report": None}
+        return {"saved": True, "report": rep}
+
+    @app.get("/api/monthly4h/export")
+    def api_export_monthly4h(fmt: str = "json"):
+        rep = db.get_state(MONTHLY_4H_STORAGE_KEY)
+        if not isinstance(rep, dict):
+            raise HTTPException(status_code=404, detail="No saved 4H Monthly-Consistency report yet. Run it first.")
+        fmt_low = fmt.strip().lower()
+        if fmt_low == "csv":
+            return PlainTextResponse(
+                content=render_monthly4h_csv(rep),
+                media_type="text/csv",
+                headers={"Content-Disposition": 'attachment; filename="AlphaPulse_4H_Monthly_60M_Breakdown.csv"'},
+            )
+        if fmt_low == "md":
+            return PlainTextResponse(
+                content=render_monthly4h_markdown(rep),
+                media_type="text/markdown",
+                headers={"Content-Disposition": 'attachment; filename="AlphaPulse_4H_Monthly_Consistency_Report.md"'},
+            )
+        return JSONResponse(
+            content=rep,
+            headers={"Content-Disposition": 'attachment; filename="AlphaPulse_4H_Monthly_Consistency_10K.json"'},
+        )
+
+    def _save_sniper4h(rep: dict) -> None:
+        db.set_state(SNIPER_4H_STORAGE_KEY, rep)
+
+    @app.post("/api/sniper4h/start")
+    def api_start_sniper4h():
+        """Start background 8-Family 4H Sniper Trade-Capture Discovery (100% strict SL-first + Blind ETH/SOL proof)."""
+        try:
+            return start_sniper4h_job(save_callback=_save_sniper4h)
+        except RuntimeError as re_err:
+            raise HTTPException(status_code=409, detail=str(re_err))
+
+    @app.get("/api/sniper4h/status")
+    def api_sniper4h_status():
+        return get_sniper4h_job_status()
+
+    @app.get("/api/sniper4h/report")
+    def api_sniper4h_report():
+        rep = db.get_state(SNIPER_4H_STORAGE_KEY)
+        if not isinstance(rep, dict):
+            return {"saved": False, "report": None}
+        return {"saved": True, "report": rep}
+
+    @app.get("/api/sniper4h/export")
+    def api_export_sniper4h(fmt: str = "json"):
+        rep = db.get_state(SNIPER_4H_STORAGE_KEY)
+        if not isinstance(rep, dict):
+            raise HTTPException(status_code=404, detail="No saved 8-Family 4H Sniper report yet. Run it first.")
+        fmt_low = fmt.strip().lower()
+        if fmt_low == "csv":
+            return PlainTextResponse(
+                content=render_sniper4h_csv(rep),
+                media_type="text/csv",
+                headers={"Content-Disposition": 'attachment; filename="AlphaPulse_4H_Sniper_60M_Breakdown.csv"'},
+            )
+        if fmt_low == "md":
+            return PlainTextResponse(
+                content=render_sniper4h_markdown(rep),
+                media_type="text/markdown",
+                headers={"Content-Disposition": 'attachment; filename="AlphaPulse_4H_Sniper_Discovery_Report.md"'},
+            )
+        return JSONResponse(
+            content=rep,
+            headers={"Content-Disposition": 'attachment; filename="AlphaPulse_4H_Sniper_8Family_Report.json"'},
+        )
 
     return app
 
