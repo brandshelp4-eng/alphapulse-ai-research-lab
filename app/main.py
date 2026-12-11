@@ -50,6 +50,13 @@ from app.sniper_4h_lab import (
     render_sniper4h_markdown,
     start_sniper4h_job,
 )
+from app.breakout_lab import (
+    BREAKOUT_STORAGE_KEY,
+    get_breakout_job_status,
+    render_breakout_csv,
+    render_breakout_markdown,
+    start_breakout_job,
+)
 from app.journal_research import (
     ALLOWED_JOURNAL_TFS,
     render_journal_grid_csv,
@@ -584,6 +591,61 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         return JSONResponse(
             content=rep,
             headers={"Content-Disposition": 'attachment; filename="AlphaPulse_4H_Sniper_8Family_Report.json"'},
+        )
+
+    def _save_breakout(rep: dict) -> None:
+        prev = db.get_state(BREAKOUT_STORAGE_KEY)
+        if isinstance(prev, dict) and isinstance(prev.get("by_timeframe"), dict) and len(rep.get("by_timeframe") or {}) < 3:
+            merged_tf = dict(prev.get("by_timeframe") or {})
+            merged_tf.update(rep.get("by_timeframe") or {})
+            rep["by_timeframe"] = merged_tf
+            champs = [v["winner"] for v in merged_tf.values() if isinstance(v, dict) and v.get("winner")]
+            champs.sort(key=lambda x: x.get("score", 0), reverse=True)
+            if champs:
+                rep["overall_champion"] = champs[0]
+            rep["timeframes_tested"] = [k for k in ("4H", "1H", "15M") if k in merged_tf]
+        db.set_state(BREAKOUT_STORAGE_KEY, rep)
+
+    @app.post("/api/breakout/start")
+    def api_start_breakout(tf: str = "all"):
+        """Start Big Breakout & Breakdown Discovery Lab (15m / 1h / 4h, 12,816+ strict SL-first tests)."""
+        try:
+            return start_breakout_job(save_callback=_save_breakout, tf_mode=tf)
+        except RuntimeError as re_err:
+            raise HTTPException(status_code=409, detail=str(re_err))
+
+    @app.get("/api/breakout/status")
+    def api_breakout_status():
+        return get_breakout_job_status()
+
+    @app.get("/api/breakout/report")
+    def api_breakout_report():
+        rep = db.get_state(BREAKOUT_STORAGE_KEY)
+        if not isinstance(rep, dict):
+            return {"saved": False, "report": None}
+        return {"saved": True, "report": rep}
+
+    @app.get("/api/breakout/export")
+    def api_export_breakout(fmt: str = "json"):
+        rep = db.get_state(BREAKOUT_STORAGE_KEY)
+        if not isinstance(rep, dict):
+            raise HTTPException(status_code=404, detail="No saved Big Breakout report yet. Run it first.")
+        fmt_low = fmt.strip().lower()
+        if fmt_low == "csv":
+            return PlainTextResponse(
+                content=render_breakout_csv(rep),
+                media_type="text/csv",
+                headers={"Content-Disposition": 'attachment; filename="AlphaPulse_Big_Breakout_Breakdown_15m_1h_4h.csv"'},
+            )
+        if fmt_low == "md":
+            return PlainTextResponse(
+                content=render_breakout_markdown(rep),
+                media_type="text/markdown",
+                headers={"Content-Disposition": 'attachment; filename="AlphaPulse_Big_Breakout_Breakdown_Report.md"'},
+            )
+        return JSONResponse(
+            content=rep,
+            headers={"Content-Disposition": 'attachment; filename="AlphaPulse_Big_Breakout_Breakdown_Report.json"'},
         )
 
     return app

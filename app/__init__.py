@@ -1,5 +1,3 @@
-"""AlphaPulse AI Research Lab — v5.4.2 Multi-Year + 4H Monthly + 16-Family Sniper Lab (CDN ZIP Fix, Paper & Research Only)."""
-
-__version__ = "5.4.2-cdn-fix"
-ENGINE_VERSION = "v4.5.3"
+__version__ = "5.5.1-big-breakout-verified"
+ENGINE_VERSION = "v5.5.1-big-breakout-verified"
 PAPER_AND_RESEARCH_ONLY = True
