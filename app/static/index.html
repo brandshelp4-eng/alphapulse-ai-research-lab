@@ -393,6 +393,59 @@
     </div>
   </div>
 
+  <div class="card" id="breakoutPanel" style="margin-top:18px;border:1px solid #8b5cf6;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+      <div>
+        <h2 style="margin:0;color:#c084fc;">Big Breakout &amp; Breakdown Discovery Lab (15m / 1h / 4h)</h2>
+        <div style="font-size:12px;color:#94a3b8;margin-top:4px;">12 Orthogonal Breakout/Breakdown Families (TTM Squeeze, BB Squeeze, NR7, Tight Box, Donchian 20/50/100, Keltner Expansion, Volume Surge, ADX Ignition, 3-Bar Ignition, Break+Retest) × 12 Runner Exits (Chandelier ATR, EMA20/50 Trail, Donchian Trail) • 100% Strict SL-First • Delta Fees + 18% GST • Blind ETH &amp; SOL Proof</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn" style="background:#7c3aed;color:#fff;font-weight:700;" onclick="startBreakoutLab('all')">Run All (15m + 1h + 4h)</button>
+        <button class="btn" style="background:#4c1d95;color:#fff;" onclick="startBreakoutLab('4h')">4H Only</button>
+        <button class="btn" style="background:#4c1d95;color:#fff;" onclick="startBreakoutLab('1h')">1H Only</button>
+        <button class="btn" style="background:#4c1d95;color:#fff;" onclick="startBreakoutLab('15m')">15M Only</button>
+        <button class="btn" onclick="loadSavedBreakout()">Load Saved Breakout Report</button>
+      </div>
+    </div>
+    <div id="boProgressWrap" style="margin-top:10px;display:none;">
+      <div style="background:#1e293b;border-radius:6px;height:10px;overflow:hidden;">
+        <div id="boProgressBar" style="background:#a855f7;height:100%;width:0%;transition:width 0.3s;"></div>
+      </div>
+      <div id="boStatus" style="font-size:12px;color:#d8b4fe;margin-top:6px;"></div>
+    </div>
+    <div id="boResultBox" style="margin-top:14px;display:none;">
+      <div id="boHeadline" style="padding:10px;background:#0f172a;border-radius:8px;border:1px solid #1e293b;font-size:13px;line-height:1.6;"></div>
+      <div id="boExportLinks" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;"></div>
+      <h3 style="margin:14px 0 6px 0;color:#d8b4fe;font-size:14px;">Timeframe Champions (4H vs 1H vs 15M + Blind ETH &amp; SOL)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>TF</th>
+              <th>Winning Breakout/Breakdown Setup</th>
+              <th>Trades / Payoff</th>
+              <th>Big Moves (3R / 5R / 8R+)</th>
+              <th>Max Single Move</th>
+              <th>PF All / OOS</th>
+              <th>Maker / Taker R</th>
+              <th>Blind ETH / SOL (PF_OOS)</th>
+            </tr>
+          </thead>
+          <tbody id="boTfBody"></tbody>
+        </table>
+      </div>
+      <h3 style="margin:14px 0 6px 0;color:#d8b4fe;font-size:14px;">Top Biggest Breakouts &amp; Breakdowns Captured (Champion)</h3>
+      <div class="table-wrap" style="max-height:360px;overflow-y:auto;">
+        <table>
+          <thead>
+            <tr><th>Side</th><th>Entry UTC</th><th>Exit UTC</th><th>Entry → Exit</th><th>Move %</th><th>Net R</th><th>1 BTC ($)</th><th>Bars</th></tr>
+          </thead>
+          <tbody id="boMovesBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
 <script>
 async function refreshStatus() {
   const r = await fetch('/api/status');
@@ -881,6 +934,93 @@ function renderSniper4hReport(rep) {
 loadSavedDiscoveryReports();
 loadSavedMonthly4h();
 loadSavedSniper4h();
+
+let boPollTimer = null;
+async function startBreakoutLab(tfMode = 'all') {
+  const wrap = document.getElementById('boProgressWrap');
+  const st = document.getElementById('boStatus');
+  if (wrap) wrap.style.display = 'block';
+  if (st) st.textContent = `Starting Big Breakout & Breakdown Lab (${tfMode.toUpperCase()})...`;
+  try {
+    const r = await fetch(`/api/breakout/start?tf=${encodeURIComponent(tfMode)}`, { method: 'POST' });
+    const d = await r.json();
+    if (d.message && st) st.textContent = d.message;
+    if (boPollTimer) clearInterval(boPollTimer);
+    boPollTimer = setInterval(pollBreakoutStatus, 2500);
+    pollBreakoutStatus();
+  } catch (e) {
+    if (st) st.textContent = 'Error starting Breakout Lab: ' + e;
+  }
+}
+
+async function pollBreakoutStatus() {
+  try {
+    const r = await fetch('/api/breakout/status');
+    const s = await r.json();
+    const wrap = document.getElementById('boProgressWrap');
+    const bar = document.getElementById('boProgressBar');
+    const st = document.getElementById('boStatus');
+    if (wrap) wrap.style.display = 'block';
+    if (bar) bar.style.width = (s.progress_pct || 0) + '%';
+    if (st) st.textContent = `[${s.progress_pct || 0}%] ${s.stage || ''} (${s.elapsed_s || 0}s)`;
+    if (s.status === 'completed') {
+      if (boPollTimer) { clearInterval(boPollTimer); boPollTimer = null; }
+      await loadSavedBreakout();
+    } else if (s.status === 'error') {
+      if (boPollTimer) { clearInterval(boPollTimer); boPollTimer = null; }
+    }
+  } catch (e) {}
+}
+
+async function loadSavedBreakout() {
+  try {
+    const r = await fetch('/api/breakout/report');
+    const d = await r.json();
+    if (!d.saved || !d.report) return;
+    renderBreakoutReport(d.report);
+  } catch (e) {}
+}
+
+function renderBreakoutReport(rep) {
+  const box = document.getElementById('boResultBox');
+  if (box) box.style.display = 'block';
+  const ch = rep.overall_champion || {};
+  const cm = ch.metrics || {};
+  document.getElementById('boHeadline').innerHTML = `
+    <div><strong style="color:#c084fc;">Big Breakout &amp; Breakdown Discovery Complete</strong> • <strong>${Number(rep.total_experiments || 0).toLocaleString()}</strong> Strict SL-First tests in ${rep.elapsed_s}s</div>
+    <div>• <strong>Overall Champion (${ch.tf || '-'}):</strong> <code>${ch.label || 'None'}</code></div>
+    <div>• <strong>Big-Move Proof:</strong> 3R+: <strong>${cm.big_3r ?? '-'}</strong> | 5R+: <strong>${cm.big_5r ?? '-'}</strong> | 8R+: <strong>${cm.big_8r ?? '-'}</strong> | Biggest Single Move: <strong style="color:#4ade80;">+${cm.max_win_r ?? '-'}R (+${cm.max_win_pct ?? '-'}%)</strong> | Payoff: <strong>${cm.payoff_ratio ?? '-'}x</strong> | PF_OOS: <strong>${cm.pf_oos ?? '-'}</strong> | Maker: <strong>+${cm.maker_r ?? '-'}R</strong> | Taker: <strong>+${cm.taker_r ?? '-'}R</strong></div>
+  `;
+  document.getElementById('boExportLinks').innerHTML = `
+    <a class="btn" style="text-decoration:none;background:#7c3aed;color:#fff;" href="/api/breakout/export?fmt=md" target="_blank">Download Breakout Report (.md)</a>
+    <a class="btn" style="text-decoration:none;background:#1d4ed8;color:#fff;" href="/api/breakout/export?fmt=csv" target="_blank">Download Leaderboard CSV</a>
+    <a class="btn" style="text-decoration:none;background:#334155;color:#fff;" href="/api/breakout/export?fmt=json" target="_blank">Download Full JSON</a>
+  `;
+  const byTf = rep.by_timeframe || {};
+  document.getElementById('boTfBody').innerHTML = ['4H', '1H', '15M'].map(tf => {
+    const b = byTf[tf];
+    if (!b || !b.winner) return '';
+    const w = b.winner, m = w.metrics || {}, eth = b.blind_eth || {}, sol = b.blind_sol || {}, bd = b.best_breakdown;
+    const bdHtml = bd ? `<div style="margin-top:4px;color:#fca5a5;"><strong>#1 Short Breakdown:</strong> <code>${bd.label}</code> (PF_OOS ${bd.metrics.pf_oos}, Taker +${bd.metrics.taker_r}R, Max +${bd.metrics.max_win_r}R)</div>` : '';
+    return `<tr>
+      <td><strong style="color:#c084fc;">${tf}</strong></td>
+      <td style="font-size:11px;"><code>${w.label}</code>${bdHtml}</td>
+      <td>${m.trades} / <strong>${m.payoff_ratio}x</strong></td>
+      <td><strong>${m.big_3r}</strong> / <strong>${m.big_5r}</strong> / <strong style="color:#4ade80;">${m.big_8r}</strong></td>
+      <td><strong style="color:#4ade80;">+${m.max_win_r}R</strong> (+${m.max_win_pct}%)</td>
+      <td>${m.pf_all} / <strong style="color:#4ade80;">${m.pf_oos}</strong></td>
+      <td>+${m.maker_r}R / <strong style="color:#4ade80;">+${m.taker_r}R</strong></td>
+      <td style="font-size:11px;">ETH: <strong>${eth.pf_oos ?? '-'}</strong> (+${eth.taker_r ?? '-'}R)<br>SOL: <strong>${sol.pf_oos ?? '-'}</strong> (+${sol.taker_r ?? '-'}R)</td>
+    </tr>`;
+  }).join('');
+  document.getElementById('boMovesBody').innerHTML = (cm.top_big_moves || []).map(mv => {
+    const sc = mv.side === 'BREAKOUT_LONG' ? '#4ade80' : '#f87171';
+    return `<tr><td style="color:${sc};font-weight:700;">${mv.side}</td><td>${mv.entry_utc}</td><td>${mv.exit_utc}</td><td>${mv.entry_px} → ${mv.exit_px}</td><td style="color:#4ade80;">+${mv.move_pct}%</td><td style="color:#4ade80;font-weight:700;">+${mv.net_r}R</td><td>$${Number(mv.net_usd_1btc).toLocaleString()}</td><td>${mv.bars_held}</td></tr>`;
+  }).join('');
+}
+
+loadSavedBreakout();
+
 setInterval(refreshStatus, 60000);
 </script>
 </body>
