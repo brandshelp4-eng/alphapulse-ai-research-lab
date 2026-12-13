@@ -1,3 +1,3 @@
-__version__ = "5.5.1-big-breakout-verified"
-ENGINE_VERSION = "v5.5.1-big-breakout-verified"
+__version__ = "6.0.1-institutional-mtf-audited"
+ENGINE_VERSION = "v6.0.1-institutional-mtf-audited"
 PAPER_AND_RESEARCH_ONLY = True

@@ -50,6 +50,13 @@ from app.sniper_4h_lab import (
     render_sniper4h_markdown,
     start_sniper4h_job,
 )
+from app.institutional_mtf_lab import (
+    INST_STORAGE_KEY,
+    get_institutional_job_status,
+    render_institutional_csv,
+    render_institutional_markdown,
+    start_institutional_job,
+)
 from app.breakout_lab import (
     BREAKOUT_STORAGE_KEY,
     get_breakout_job_status,
@@ -646,6 +653,48 @@ def create_app(db_path: Optional[str] = None, enable_live_collector: Optional[bo
         return JSONResponse(
             content=rep,
             headers={"Content-Disposition": 'attachment; filename="AlphaPulse_Big_Breakout_Breakdown_Report.json"'},
+        )
+
+    @app.post("/api/institutional/start")
+    def api_start_institutional():
+        """Start v6.0 Institutional 1D+4H Asymmetric Multi-Regime Research Engine (672 realistic tests)."""
+        try:
+            return start_institutional_job(save_callback=lambda rep: db.set_state(INST_STORAGE_KEY, rep))
+        except RuntimeError as re_err:
+            raise HTTPException(status_code=409, detail=str(re_err))
+
+    @app.get("/api/institutional/status")
+    def api_institutional_status():
+        return get_institutional_job_status()
+
+    @app.get("/api/institutional/report")
+    def api_institutional_report():
+        rep = db.get_state(INST_STORAGE_KEY)
+        if not isinstance(rep, dict):
+            return {"saved": False, "report": None}
+        return {"saved": True, "report": rep}
+
+    @app.get("/api/institutional/export")
+    def api_export_institutional(fmt: str = "json"):
+        rep = db.get_state(INST_STORAGE_KEY)
+        if not isinstance(rep, dict):
+            raise HTTPException(status_code=404, detail="No saved Institutional 1D+4H report yet. Run it first.")
+        fmt_low = fmt.strip().lower()
+        if fmt_low == "csv":
+            return PlainTextResponse(
+                content=render_institutional_csv(rep),
+                media_type="text/csv",
+                headers={"Content-Disposition": 'attachment; filename="AlphaPulse_v6_Institutional_1D_4H_Report.csv"'},
+            )
+        if fmt_low == "md":
+            return PlainTextResponse(
+                content=render_institutional_markdown(rep),
+                media_type="text/markdown",
+                headers={"Content-Disposition": 'attachment; filename="AlphaPulse_v6_Institutional_1D_4H_Report.md"'},
+            )
+        return JSONResponse(
+            content=rep,
+            headers={"Content-Disposition": 'attachment; filename="AlphaPulse_v6_Institutional_1D_4H_Report.json"'},
         )
 
     return app
