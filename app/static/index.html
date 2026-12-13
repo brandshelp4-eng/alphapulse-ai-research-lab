@@ -984,6 +984,63 @@ async function pollBreakoutStatus() {
     if (s.status === 'completed') {
       if (boPollTimer) { clearInterval(boPollTimer); boPollTimer = null; }
       await loadSavedBreakout();
+    } else if (s.status === 'error') {
+      if (boPollTimer) { clearInterval(boPollTimer); boPollTimer = null; }
+    }
+  } catch (e) {}
+}
+
+async function loadSavedBreakout() {
+  try {
+    const r = await fetch('/api/breakout/report');
+    const d = await r.json();
+    if (!d.saved || !d.report) return;
+    renderBreakoutReport(d.report);
+  } catch (e) {}
+}
+
+function renderBreakoutReport(rep) {
+  const box = document.getElementById('boResultBox');
+  if (box) box.style.display = 'block';
+  const ch = rep.overall_champion || {};
+  const cm = ch.metrics || {};
+  document.getElementById('boHeadline').innerHTML = `
+    <div><strong style="color:#c084fc;">Big Breakout &amp; Breakdown Discovery Complete</strong> • <strong>${Number(rep.total_experiments || 0).toLocaleString()}</strong> Strict SL-First tests in ${rep.elapsed_s}s</div>
+    <div>• <strong>Overall Champion (${ch.tf || '-'}):</strong> <code>${ch.label || 'None'}</code></div>
+    <div>• <strong>Big-Move Proof:</strong> 3R+: <strong>${cm.big_3r ?? '-'}</strong> | 5R+: <strong>${cm.big_5r ?? '-'}</strong> | 8R+: <strong>${cm.big_8r ?? '-'}</strong> | Biggest Single Move: <strong style="color:#4ade80;">+${cm.max_win_r ?? '-'}R (+${cm.max_win_pct ?? '-'}%)</strong> | Payoff: <strong>${cm.payoff_ratio ?? '-'}x</strong> | PF_OOS: <strong>${cm.pf_oos ?? '-'}</strong> | Maker: <strong>+${cm.maker_r ?? '-'}R</strong> | Taker: <strong>+${cm.taker_r ?? '-'}R</strong></div>
+  `;
+  document.getElementById('boExportLinks').innerHTML = `
+    <a class="btn" style="text-decoration:none;background:#7c3aed;color:#fff;" href="/api/breakout/export?fmt=md" target="_blank">Download Breakout Report (.md)</a>
+    <a class="btn" style="text-decoration:none;background:#1d4ed8;color:#fff;" href="/api/breakout/export?fmt=csv" target="_blank">Download Leaderboard CSV</a>
+    <a class="btn" style="text-decoration:none;background:#334155;color:#fff;" href="/api/breakout/export?fmt=json" target="_blank">Download Full JSON</a>
+  `;
+  const byTf = rep.by_timeframe || {};
+  document.getElementById('boTfBody').innerHTML = ['4H', '1H', '15M'].map(tf => {
+    const b = byTf[tf];
+    if (!b || !b.winner) return '';
+    const w = b.winner, m = w.metrics || {}, eth = b.blind_eth || {}, sol = b.blind_sol || {}, bd = b.best_breakdown;
+    const bdHtml = bd ? `<div style="margin-top:4px;color:#fca5a5;"><strong>#1 Short Breakdown:</strong> <code>${bd.label}</code> (PF_OOS ${bd.metrics.pf_oos}, Taker +${bd.metrics.taker_r}R, Max +${bd.metrics.max_win_r}R)</div>` : '';
+    return `<tr>
+      <td><strong style="color:#c084fc;">${tf}</strong></td>
+      <td style="font-size:11px;"><code>${w.label}</code>${bdHtml}</td>
+      <td>${m.trades} / <strong>${m.payoff_ratio}x</strong></td>
+      <td><strong>${m.big_3r}</strong> / <strong>${m.big_5r}</strong> / <strong style="color:#4ade80;">${m.big_8r}</strong></td>
+      <td><strong style="color:#4ade80;">+${m.max_win_r}R</strong> (+${m.max_win_pct}%)</td>
+      <td>${m.pf_all} / <strong style="color:#4ade80;">${m.pf_oos}</strong></td>
+      <td>+${m.maker_r}R / <strong style="color:#4ade80;">+${m.taker_r}R</strong></td>
+      <td style="font-size:11px;">ETH: <strong>${eth.pf_oos ?? '-'}</strong> (+${eth.taker_r ?? '-'}R)<br>SOL: <strong>${sol.pf_oos ?? '-'}</strong> (+${sol.taker_r ?? '-'}R)</td>
+    </tr>`;
+  }).join('');
+  document.getElementById('boMovesBody').innerHTML = (cm.top_big_moves || []).map(mv => {
+    const sc = mv.side === 'BREAKOUT_LONG' ? '#4ade80' : '#f87171';
+    return `<tr><td style="color:${sc};font-weight:700;">${mv.side}</td><td>${mv.entry_utc}</td><td>${mv.exit_utc}</td><td>${mv.entry_px} → ${mv.exit_px}</td><td style="color:#4ade80;">+${mv.move_pct}%</td><td style="color:#4ade80;font-weight:700;">+${mv.net_r}R</td><td>$${Number(mv.net_usd_1btc).toLocaleString()}</td><td>${mv.bars_held}</td></tr>`;
+  }).join('');
+}
+
+loadSavedBreakout();
+
+setInterval(refreshStatus, 60000);
+
 let instPollTimer = null;
 function fmtInstR(v) {
   const n = Number(v || 0);
@@ -1096,62 +1153,8 @@ function renderInstitutionalReport(rep) {
 }
 loadSavedInstitutional();
 
-    } else if (s.status === 'error') {
-      if (boPollTimer) { clearInterval(boPollTimer); boPollTimer = null; }
-    }
-  } catch (e) {}
-}
-
-async function loadSavedBreakout() {
-  try {
-    const r = await fetch('/api/breakout/report');
-    const d = await r.json();
-    if (!d.saved || !d.report) return;
-    renderBreakoutReport(d.report);
-  } catch (e) {}
-}
-
-function renderBreakoutReport(rep) {
-  const box = document.getElementById('boResultBox');
-  if (box) box.style.display = 'block';
-  const ch = rep.overall_champion || {};
-  const cm = ch.metrics || {};
-  document.getElementById('boHeadline').innerHTML = `
-    <div><strong style="color:#c084fc;">Big Breakout &amp; Breakdown Discovery Complete</strong> • <strong>${Number(rep.total_experiments || 0).toLocaleString()}</strong> Strict SL-First tests in ${rep.elapsed_s}s</div>
-    <div>• <strong>Overall Champion (${ch.tf || '-'}):</strong> <code>${ch.label || 'None'}</code></div>
-    <div>• <strong>Big-Move Proof:</strong> 3R+: <strong>${cm.big_3r ?? '-'}</strong> | 5R+: <strong>${cm.big_5r ?? '-'}</strong> | 8R+: <strong>${cm.big_8r ?? '-'}</strong> | Biggest Single Move: <strong style="color:#4ade80;">+${cm.max_win_r ?? '-'}R (+${cm.max_win_pct ?? '-'}%)</strong> | Payoff: <strong>${cm.payoff_ratio ?? '-'}x</strong> | PF_OOS: <strong>${cm.pf_oos ?? '-'}</strong> | Maker: <strong>+${cm.maker_r ?? '-'}R</strong> | Taker: <strong>+${cm.taker_r ?? '-'}R</strong></div>
-  `;
-  document.getElementById('boExportLinks').innerHTML = `
-    <a class="btn" style="text-decoration:none;background:#7c3aed;color:#fff;" href="/api/breakout/export?fmt=md" target="_blank">Download Breakout Report (.md)</a>
-    <a class="btn" style="text-decoration:none;background:#1d4ed8;color:#fff;" href="/api/breakout/export?fmt=csv" target="_blank">Download Leaderboard CSV</a>
-    <a class="btn" style="text-decoration:none;background:#334155;color:#fff;" href="/api/breakout/export?fmt=json" target="_blank">Download Full JSON</a>
-  `;
-  const byTf = rep.by_timeframe || {};
-  document.getElementById('boTfBody').innerHTML = ['4H', '1H', '15M'].map(tf => {
-    const b = byTf[tf];
-    if (!b || !b.winner) return '';
-    const w = b.winner, m = w.metrics || {}, eth = b.blind_eth || {}, sol = b.blind_sol || {}, bd = b.best_breakdown;
-    const bdHtml = bd ? `<div style="margin-top:4px;color:#fca5a5;"><strong>#1 Short Breakdown:</strong> <code>${bd.label}</code> (PF_OOS ${bd.metrics.pf_oos}, Taker +${bd.metrics.taker_r}R, Max +${bd.metrics.max_win_r}R)</div>` : '';
-    return `<tr>
-      <td><strong style="color:#c084fc;">${tf}</strong></td>
-      <td style="font-size:11px;"><code>${w.label}</code>${bdHtml}</td>
-      <td>${m.trades} / <strong>${m.payoff_ratio}x</strong></td>
-      <td><strong>${m.big_3r}</strong> / <strong>${m.big_5r}</strong> / <strong style="color:#4ade80;">${m.big_8r}</strong></td>
-      <td><strong style="color:#4ade80;">+${m.max_win_r}R</strong> (+${m.max_win_pct}%)</td>
-      <td>${m.pf_all} / <strong style="color:#4ade80;">${m.pf_oos}</strong></td>
-      <td>+${m.maker_r}R / <strong style="color:#4ade80;">+${m.taker_r}R</strong></td>
-      <td style="font-size:11px;">ETH: <strong>${eth.pf_oos ?? '-'}</strong> (+${eth.taker_r ?? '-'}R)<br>SOL: <strong>${sol.pf_oos ?? '-'}</strong> (+${sol.taker_r ?? '-'}R)</td>
-    </tr>`;
-  }).join('');
-  document.getElementById('boMovesBody').innerHTML = (cm.top_big_moves || []).map(mv => {
-    const sc = mv.side === 'BREAKOUT_LONG' ? '#4ade80' : '#f87171';
-    return `<tr><td style="color:${sc};font-weight:700;">${mv.side}</td><td>${mv.entry_utc}</td><td>${mv.exit_utc}</td><td>${mv.entry_px} → ${mv.exit_px}</td><td style="color:#4ade80;">+${mv.move_pct}%</td><td style="color:#4ade80;font-weight:700;">+${mv.net_r}R</td><td>$${Number(mv.net_usd_1btc).toLocaleString()}</td><td>${mv.bars_held}</td></tr>`;
-  }).join('');
-}
-
-loadSavedBreakout();
-
-setInterval(refreshStatus, 60000);
+window.startInstitutionalLab = startInstitutionalLab;
+window.loadSavedInstitutional = loadSavedInstitutional;
 </script>
 </body>
 </html>
