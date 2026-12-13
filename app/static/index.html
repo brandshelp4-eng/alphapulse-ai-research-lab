@@ -393,6 +393,24 @@
     </div>
   </div>
 
+  <div class="card" id="institutionalPanel" style="margin-top:18px;border:1px solid #10b981;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+      <div>
+        <h2 style="margin:0;color:#34d399;">v6.0.1 Institutional 1D+4H Asymmetric Multi-Regime Lab</h2>
+        <div style="font-size:12px;color:#94a3b8;margin-top:4px;">Zero-Lookahead 1D Macro Regime + Separate Long/Short Matrices (672 Tests) • Delta Fees + 18% GST + 0.03%/side Slippage + 8h Funding • Rolling Walk-Forward • 1,000× Monte Carlo DD • Blind ETH &amp; SOL • Regime / Quarter / IST Slot Audit</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn" style="background:#059669;color:#fff;font-weight:700;" onclick="startInstitutionalLab()">Run Institutional 1D+4H Lab</button>
+        <button class="btn" onclick="loadSavedInstitutional()">Load Saved v6.0 Report</button>
+      </div>
+    </div>
+    <div id="instStatus" style="margin-top:10px;font-size:13px;color:#cbd5e1;">Ready — Click Run Institutional 1D+4H Lab</div>
+    <div style="background:#0f172a;border-radius:6px;height:8px;margin-top:6px;overflow:hidden;">
+      <div id="instProgressBar" style="height:100%;width:0%;background:#10b981;transition:width 0.3s;"></div>
+    </div>
+    <div id="instResultBox" style="margin-top:14px;display:none;"></div>
+  </div>
+
   <div class="card" id="breakoutPanel" style="margin-top:18px;border:1px solid #8b5cf6;">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
       <div>
@@ -966,6 +984,118 @@ async function pollBreakoutStatus() {
     if (s.status === 'completed') {
       if (boPollTimer) { clearInterval(boPollTimer); boPollTimer = null; }
       await loadSavedBreakout();
+let instPollTimer = null;
+function fmtInstR(v) {
+  const n = Number(v || 0);
+  return `${n >= 0 ? '+' : ''}${n.toFixed(2)}R`;
+}
+function fmtInstUsd(v) {
+  const n = Math.round(Number(v || 0));
+  return `${n >= 0 ? '+$' : '-$'}${Math.abs(n).toLocaleString()}`;
+}
+async function startInstitutionalLab() {
+  const st = document.getElementById('instStatus');
+  if (st) st.textContent = 'Starting v6.0.1 Institutional 1D+4H Asymmetric Lab...';
+  try {
+    const r = await fetch('/api/institutional/start', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) { if (st) st.textContent = d.detail || 'Error starting lab'; return; }
+    if (instPollTimer) clearInterval(instPollTimer);
+    instPollTimer = setInterval(pollInstitutionalStatus, 2500);
+    pollInstitutionalStatus();
+  } catch (e) {
+    if (st) st.textContent = 'Error starting Institutional Lab: ' + e;
+  }
+}
+async function pollInstitutionalStatus() {
+  try {
+    const r = await fetch('/api/institutional/status');
+    const d = await r.json();
+    const st = document.getElementById('instStatus');
+    const pb = document.getElementById('instProgressBar');
+    if (st) st.textContent = `${d.stage || ''} (${d.progress_pct || 0}%)`;
+    if (pb) pb.style.width = `${d.progress_pct || 0}%`;
+    if (!d.running) {
+      if (instPollTimer) { clearInterval(instPollTimer); instPollTimer = null; }
+      if (d.status === 'completed') await loadSavedInstitutional();
+    }
+  } catch (e) {}
+}
+async function loadSavedInstitutional() {
+  try {
+    const r = await fetch('/api/institutional/report');
+    const d = await r.json();
+    if (d.saved && d.report) renderInstitutionalReport(d.report);
+  } catch (e) {}
+}
+function renderInstitutionalReport(rep) {
+  const box = document.getElementById('instResultBox');
+  if (!box || !rep) return;
+  box.style.display = 'block';
+  const duo = rep.combined_asymmetric_duo || {};
+  const dm = duo.metrics || {};
+  const eth = duo.blind_eth || {};
+
+  const renderTopRows = (items) => (items || []).map((it, idx) => {
+    const m = it.metrics || {};
+    const be = it.blind_eth || {};
+    const bs = it.blind_sol || {};
+    return `<tr>
+      <td>#${idx + 1} <code>${it.label}</code></td>
+      <td>${m.trades || 0} (${m.win_pct || 0}%)</td>
+      <td>${m.pf_all || 0} (${m.pf_oos || 0})</td>
+      <td style="color:${(m.maker_r||0)>=0?'#4ade80':'#f87171'};font-weight:700;">${fmtInstR(m.maker_r)} / ${fmtInstR(m.taker_r)}</td>
+      <td>${m.max_dd_r || 0}R (MC95 ${m.mc95_dd_r || 0}R)</td>
+      <td>${be.pf_all || 0} / ${bs.pf_all || 0}</td>
+    </tr>`;
+  }).join('');
+
+  const yrRows = (duo.yearly_breakdown || []).map(y => `
+    <tr>
+      <td><strong>${y.year}</strong></td>
+      <td>${y.trades} (${y.long_trades}L / ${y.short_trades}S)</td>
+      <td>${y.wins}/${y.losses} (${y.win_pct}%)</td>
+      <td>${y.max_dd_r}R</td>
+      <td style="color:${y.maker_r >= 0 ? '#4ade80' : '#f87171'};font-weight:700;">${fmtInstR(y.maker_r)} (${fmtInstUsd(y.maker_usd)})</td>
+    </tr>`).join('');
+
+  const sliceRows = (arr) => (arr || []).map(r => `
+    <tr>
+      <td>${r.bucket}</td>
+      <td>${r.trades}</td>
+      <td>${r.win_pct}%</td>
+      <td>${r.pf_is} / ${r.pf_oos}</td>
+      <td style="color:${r.maker_r>=0?'#4ade80':'#f87171'};">${fmtInstR(r.maker_r)}</td>
+    </tr>`).join('');
+
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+      <div><strong style="color:#34d399;">v6.0.1 Institutional 1D+4H Complete</strong> • <strong>${rep.experiments_total}</strong> realistic tests in ${rep.elapsed_sec}s • Green Years: <strong>${duo.green_years || '-'}</strong> • Overlaps Skipped: <strong>${duo.overlaps_skipped ?? 0}</strong></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <a class="btn" style="text-decoration:none;background:#059669;color:#fff;" href="/api/institutional/export?fmt=md" target="_blank">Download Report (.md)</a>
+        <a class="btn" style="text-decoration:none;background:#1d4ed8;color:#fff;" href="/api/institutional/export?fmt=csv" target="_blank">Download CSV</a>
+        <a class="btn" style="text-decoration:none;background:#334155;color:#fff;" href="/api/institutional/export?fmt=json" target="_blank">Download JSON</a>
+      </div>
+    </div>
+    <div style="background:#0f172a;padding:10px 12px;border-radius:8px;font-size:13px;margin-bottom:10px;">
+      <div><strong>LONG #1:</strong> <code>${duo.long_engine || '-'}</code></div>
+      <div><strong>SHORT #1:</strong> <code>${duo.short_engine || '-'}</code></div>
+      <div style="margin-top:6px;">Trades: <strong>${dm.trades || 0}</strong> | WR: <strong>${dm.win_pct || 0}%</strong> | PF: <strong>${dm.pf_all || 0}</strong> (OOS <strong>${dm.pf_oos || 0}</strong>) | Maker: <strong style="color:${(dm.maker_r||0)>=0?'#4ade80':'#f87171'};">${fmtInstR(dm.maker_r)}</strong> | Taker: <strong>${fmtInstR(dm.taker_r)}</strong> | 1 BTC: <strong>${fmtInstUsd(dm.maker_usd)}</strong> | Max DD: <strong>${dm.max_dd_r || 0}R</strong> (MC95: <strong>${dm.mc95_dd_r || 0}R</strong>) | Blind ETH PF: <strong>${eth.pf_all || 0}</strong> (${fmtInstR(eth.maker_r)})</div>
+    </div>
+    <h3 style="margin:10px 0 6px 0;color:#6ee7b7;font-size:14px;">Top 5 Asymmetric Long Winners (1D+4H)</h3>
+    <div style="overflow-x:auto;"><table style="width:100%;font-size:12px;"><thead><tr><th>Setup</th><th>Tr (WR%)</th><th>PF (OOS)</th><th>Maker / Taker R</th><th>DD (MC95)</th><th>ETH / SOL PF</th></tr></thead><tbody>${renderTopRows(rep.top_long)}</tbody></table></div>
+    <h3 style="margin:12px 0 6px 0;color:#fca5a5;font-size:14px;">Top 5 Asymmetric Short Winners (1D+4H)</h3>
+    <div style="overflow-x:auto;"><table style="width:100%;font-size:12px;"><thead><tr><th>Setup</th><th>Tr (WR%)</th><th>PF (OOS)</th><th>Maker / Taker R</th><th>DD (MC95)</th><th>ETH / SOL PF</th></tr></thead><tbody>${renderTopRows(rep.top_short)}</tbody></table></div>
+    <h3 style="margin:12px 0 6px 0;color:#6ee7b7;font-size:14px;">Combined Asymmetric Duo — Yearly Breakdown (Net of Fees + GST + Slippage + Funding)</h3>
+    <div style="overflow-x:auto;"><table style="width:100%;font-size:12px;"><thead><tr><th>Year</th><th>Trades (L/S)</th><th>Hit/SL (WR%)</th><th>DD</th><th>Maker R (1 BTC $)</th></tr></thead><tbody>${yrRows}</tbody></table></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:12px;">
+      <div><h4 style="margin:0 0 6px 0;color:#6ee7b7;">By Trend Regime (IS / OOS PF)</h4><table style="width:100%;font-size:12px;"><thead><tr><th>Regime</th><th>Tr</th><th>WR</th><th>IS/OOS PF</th><th>Net R</th></tr></thead><tbody>${sliceRows(duo.by_regime)}</tbody></table></div>
+      <div><h4 style="margin:0 0 6px 0;color:#6ee7b7;">By Quarter / Season (IS / OOS PF)</h4><table style="width:100%;font-size:12px;"><thead><tr><th>Quarter</th><th>Tr</th><th>WR</th><th>IS/OOS PF</th><th>Net R</th></tr></thead><tbody>${sliceRows(duo.by_quarter)}</tbody></table></div>
+      <div><h4 style="margin:0 0 6px 0;color:#6ee7b7;">By 4H IST Time-Slot (IS / OOS PF)</h4><table style="width:100%;font-size:12px;"><thead><tr><th>IST Slot</th><th>Tr</th><th>WR</th><th>IS/OOS PF</th><th>Net R</th></tr></thead><tbody>${sliceRows(duo.by_ist_slot)}</tbody></table></div>
+    </div>`;
+}
+loadSavedInstitutional();
+
     } else if (s.status === 'error') {
       if (boPollTimer) { clearInterval(boPollTimer); boPollTimer = null; }
     }
